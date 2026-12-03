@@ -1,0 +1,29 @@
+# TensorFold recipe 3c1c460 | Blackfrost Derisked c352150a | DFlash2 4f9088e
+[Unit]
+Description=Inkling 2 Mini Derisked (TensorFold) on GB10
+Wants=inkling-text-compat.service
+After=inkling-text-compat.service
+StartLimitBurst=2
+
+[Service]
+EnvironmentFile=
+MemoryMax=67G
+MemorySwapMax=0
+Restart=on-failure
+ExecCondition=
+ExecStart=
+ExecStart=/usr/bin/docker run --cidfile=/home/obj/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid --name vllm-aeon-ultimate-uncensored-nvfp4 \
+    --cgroup-parent app.slice --gpus all --ipc host -p 127.0.0.1:30000:30000 \
+    --mount type=bind,src=/home/obj/models/hf/Inkling-2-Mini-Derisked-c352150a,dst=/models/inkling,readonly \
+    --mount type=bind,src=/home/obj/models/hf/Inkling-2-Mini-DFlash2-4f9088e,dst=/models/draft,readonly \
+    --ulimit memlock=-1 --ulimit stack=67108864 --memory-swappiness 0 --memory 67g --memory-swap 67g --oom-score-adj 800 \
+    -e TENSORFOLD_MEMORY_RESERVE_GIB=7 -e TF_REASONING_FIELD=reasoning_content \
+    -e TF_INKLING2_ATTN_FP8=0 -e TF_INKLING2_PREFILL_TC=0 -e TF_INKLING2_ATTN_FP8_TC=0 \
+    @TENSORFOLD_IMAGE@ tensorfold-native serve /models/inkling --name nokeepai/Inkling-2-Mini-Unbound \
+    --host 0.0.0.0 --port 30000 --no-update-check --context 262144 --parallel 8 --kv-cache fp8 \
+    --drafter /models/draft --prompt-cache-gib 2 --vision --thinking \
+    --max-tokens 50000 --temperature 0.6 --top-p 1.0 --top-k 0
+ExecStartPost=
+ExecStartPost=/home/obj/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh
+ExecStartPost=/home/obj/.local/bin/gb10_service_ready.sh chat http://127.0.0.1:30000 nokeepai/Inkling-2-Mini-Unbound --deadline 720 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4
+ExecStartPost=-/usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/bash --noprofile --norc /home/obj/.local/bin/gb10_retain_container_inspect.sh --snapshot-live --container vllm-aeon-ultimate-uncensored-nvfp4 --cidfile /home/obj/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid --output %t/gb10-memory-guardian/last-aeon-ultimate-uncensored-nvfp4-inspect.json
