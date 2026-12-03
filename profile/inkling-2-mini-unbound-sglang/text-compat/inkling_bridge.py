@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Expose the Inkling SGLang server under its canonical and legacy model names."""
+"""Expose Inkling under its canonical and legacy model names."""
 
 import argparse
+import json
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-from socket import timeout
 from urllib.parse import unquote, urlsplit
-
 
 CANONICAL = "nokeepai/Inkling-2-Mini-Unbound"
 RUNBOOK_ALIAS = "inkling-2-mini-uncensored"
@@ -41,6 +39,8 @@ GENERATIONS = {CHAT, "/v1/completions", RESPONSES}
 TOKENIZATION = {"/tokenize", "/v1/tokenize", "/detokenize", "/v1/detokenize"}
 READ_ROUTES = {"/health", "/health_generate", "/metrics", "/get_model_info", "/model_info"}
 BODY_LIMIT = 32 * 1024 * 1024
+MAX_THINKING_TOKENS = 32_768
+MAX_COMPLETION_TOKENS = 50_000
 
 
 class RequestError(Exception):
@@ -86,10 +86,13 @@ def normalize(body, path):
         old_profile = MODELS.get(model) or native_effort or effort
         if old_profile is None and template.get("enable_thinking", thinking) is False:
             old_profile = "none"
-        if isinstance(old_profile, str) and old_profile in OLD_GUARD_SAMPLING:
-            if tuple(body.get(key) for key in OLD_GUARD_FIELDS) == OLD_GUARD_SAMPLING[old_profile]:
-                for key in OLD_GUARD_FIELDS:
-                    body.pop(key)
+        if (
+            isinstance(old_profile, str)
+            and old_profile in OLD_GUARD_SAMPLING
+            and tuple(body.get(key) for key in OLD_GUARD_FIELDS) == OLD_GUARD_SAMPLING[old_profile]
+        ):
+            for key in OLD_GUARD_FIELDS:
+                body.pop(key)
     if legacy_model or guard_disabled:
         body.pop("thinking_token_budget", None)
 
@@ -163,6 +166,31 @@ def inkling_runtime_limits(metrics, nominal_context):
     return (context, context - 6) if context > 6 else None
 
 
+def normalize_tensorfold(body, path):
+    if path not in GENERATIONS:
+        return body
+    effort = body.get("reasoning_effort")
+    if path == RESPONSES:
+        effort = (body.get("reasoning") or {}).get("effort")
+    budgets = [body.get("thinking_budget"), body.pop("thinking_token_budget", None)]
+    params = body.get("custom_params")
+    if isinstance(params, dict):
+        budgets.append(params.pop("inkling_thinking_budget", None))
+        if not params:
+            body.pop("custom_params")
+    budgets = [budget for budget in budgets if type(budget) is int and budget > 0]
+    if effort == "max":
+        budgets.append(MAX_THINKING_TOKENS)
+        limit = "max_output_tokens" if path == RESPONSES else "max_tokens"
+        fields = (limit, "max_tokens", "max_completion_tokens")
+        requested = [body.get(key) for key in fields]
+        limits = [value for value in requested if type(value) is int and value > 0]
+        body[limit] = min([MAX_COMPLETION_TOKENS, *limits])
+    if budgets:
+        body["thinking_budget"] = min(budgets)
+    return body
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(30)
@@ -215,6 +243,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             model_list = path == "/v1/models"
             model_detail = path.startswith("/v1/models/")
             is_models = self.command == "GET" and (model_list or model_detail)
+            tensorfold = self.server.backend_kind == "tensorfold"
+            tensorfold_info = tensorfold and self.command == "GET" and path in {"/get_model_info", "/model_info"}
             body = None
             headers = {}
             response_route = path.split("/")
@@ -225,19 +255,39 @@ class BridgeHandler(BaseHTTPRequestHandler):
                          and response_route[3] and response_route[4] == "cancel"))
             )
             if self.command == "POST" and path in GENERATIONS | TOKENIZATION:
-                body = json.dumps(normalize(self.read_json(), path), ensure_ascii=False).encode()
+                payload = normalize(self.read_json(), path)
+                if tensorfold:
+                    payload = normalize_tensorfold(payload, path)
+                body = json.dumps(payload, ensure_ascii=False).encode()
                 headers["Content-Type"] = "application/json"
             elif not is_response_action and not (self.command == "GET" and (is_models or path in READ_ROUTES)):
                 raise RequestError(404, "Route not found.")
 
+            upstream_path = self.path
+            if is_models or tensorfold_info:
+                upstream_path = "/v1/models"
+            elif tensorfold and path == "/health_generate":
+                upstream_path = "/health"
             conn = HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=10)
             conn.connect()
             conn.sock.settimeout(self.server.backend_timeout)
-            conn.request(self.command, "/v1/models" if is_models else self.path, body, headers)
+            conn.request(self.command, upstream_path, body, headers)
             upstream = conn.getresponse()
             if is_models and upstream.status == 200:
                 data = self.model_metadata(upstream, path, model_list)
                 self.send_json(200, data)
+                return
+            if tensorfold_info and upstream.status == 200:
+                card = self.model_metadata(upstream, f"/v1/models/{CANONICAL}", False)
+                self.send_json(200, {
+                    "served_model_name": CANONICAL,
+                    "model_type": "inkling2_loop",
+                    "architectures": ["Inkling2LoopForConditionalGeneration"],
+                    "is_generation": True,
+                    "context_length": card["context_length"],
+                    "max_model_len": card["max_model_len"],
+                    "preferred_sampling_params": DEFAULT_SAMPLING,
+                })
                 return
 
             started = True
@@ -252,7 +302,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except RequestError as exc:
             if not started:
                 self.send_error_json(exc.status, str(exc))
-        except timeout:
+        except TimeoutError:
             if not started:
                 self.send_error_json(504, "The model server or request timed out.")
         except (ConnectionResetError, BrokenPipeError):
@@ -274,10 +324,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not model_list and model not in MODELS:
             raise RequestError(404, "The requested model does not exist.")
         nominal = card["max_model_len"]
-        limits = inkling_runtime_limits(self.read_metadata("/metrics"), nominal)
-        if limits is None:
-            info = json.loads(self.read_metadata("/server_info") or "{}")
-            limits = (info.get("max_req_len"), info.get("max_req_input_len"))
+        if self.server.backend_kind == "tensorfold":
+            limits = (nominal, None)
+        else:
+            limits = inkling_runtime_limits(self.read_metadata("/metrics"), nominal)
+            if limits is None:
+                info = json.loads(self.read_metadata("/server_info") or "{}")
+                limits = (info.get("max_req_len"), info.get("max_req_input_len"))
         context, input_limit = limits
         if type(context) is not int or not 0 < context <= nominal:
             raise RequestError(502, "The model server did not report its effective context length.")
@@ -301,11 +354,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             info_connection.close()
 
 
-def make_server(host, port, backend_host, backend_port, timeout_seconds):
+def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang"):
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds
+    server.backend_kind = backend_kind
     return server
 
 
@@ -315,11 +369,12 @@ def main():
     parser.add_argument("--port", type=int, default=18010)
     parser.add_argument("--backend-host", default="127.0.0.1")
     parser.add_argument("--backend-port", type=int, default=30000)
+    parser.add_argument("--backend-kind", choices=("sglang", "tensorfold"), default="sglang")
     parser.add_argument("--timeout", type=float, default=1800, help="Upstream read timeout in seconds")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout) as server:
+    with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout, args.backend_kind) as server:
         server.serve_forever()
 
 
