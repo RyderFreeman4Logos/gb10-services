@@ -1,0 +1,213 @@
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -69,6 +69,9 @@
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: ?u32 = null,
++    /// A reply framed in separate thinking blocks counts only their generated payload tokens.
++    think_start: ?u32 = null,
++    think_tool: ?u32 = null,
+     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
+     answer_max: u32 = 0,
+     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -59,6 +59,8 @@
+         .think_budget = r.think_budget,
+         .think_close = r.think_close,
+         .think_end = if (r.think_end) |t| t else -1,
++        .think_start = r.think_start,
++        .think_tool = r.think_tool,
+         .answer_max = r.answer_max,
+         .logprobs = r.logprobs,
+         .prompt_logprobs = r.prompt_logprobs,
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -131,6 +131,8 @@
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: i64 = -1,
++    think_start: ?u32 = null,
++    think_tool: ?u32 = null,
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
+     loop_guard: bool = false,
+@@ -168,6 +170,9 @@
+     think_budget: u32,
+     think_close: []const u32,
+     think_end: i64,
++    think_start: ?u32,
++    think_tool: ?u32,
++    block_thinking: BlockThinking = .{},
+     think_open: bool,
+     answer_max: u32,
+     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
+@@ -270,7 +275,9 @@
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
++            .think_start = spec.think_start,
++            .think_tool = spec.think_tool,
++            .think_open = spec.think_start == null and (spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0))),
+             .answer_max = spec.answer_max,
+             .loop_guard = spec.loop_guard,
+             .loop_stop = spec.loop_stop,
+@@ -395,8 +402,37 @@
+         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
+     }
+
++    const BlockThinking = struct {
++        phase: enum { other, thinking, tool } = .other,
++        used: u32 = 0,
++
++        fn follow(b: *BlockThinking, s: *const Stream, token: u32) void {
++            if (@as(i64, token) == s.think_end) {
++                b.phase = .other;
++            } else if (b.phase != .tool and token == s.think_start.?) {
++                b.phase = .thinking;
++            } else if (b.phase != .tool and s.think_tool == token) {
++                b.phase = .tool;
++            } else if (b.phase == .thinking) {
++                b.used += 1;
++            }
++        }
++
++        fn exhausted(b: BlockThinking, limit: u32) bool {
++            return b.phase == .thinking and b.used >= limit;
++        }
++    };
++
+     /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
++        if (s.think_start != null) {
++            var block = s.block_thinking;
++            for (tokens, 0..) |token, i| {
++                if (block.exhausted(s.think_budget)) return i;
++                block.follow(s, token);
++            }
++            return null;
++        }
+         if (!s.budgetActive()) return null;
+         const done = s.emitted().len;
+         for (tokens, 0..) |t, i| {
+@@ -408,11 +444,13 @@
+
+     /// The thinking budget's cut falls within the next `rows` tokens.
+     pub fn budgetWithin(s: *const Stream, rows: usize) bool {
++        if (s.think_start != null) return s.block_thinking.used + rows >= s.think_budget;
+         return s.budgetActive() and s.emitted().len + rows >= s.think_budget;
+     }
+
+     /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
+     pub fn cutsNext(s: *const Stream) bool {
++        if (s.think_start != null) return s.block_thinking.exhausted(s.think_budget);
+         return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
+     }
+
+@@ -483,6 +521,7 @@
+             s.context.appendAssumeCapacity(t);
+             if (rows.len > 0) s.rows.appendAssumeCapacity(rows[i]);
+             landed += 1;
++            if (s.think_start != null) s.block_thinking.follow(s, t);
+             if (@as(i64, t) == s.think_end) {
+                 s.think_open = false;
+                 if (s.answer_from == null) s.answer_from = s.emitted().len;
+@@ -598,3 +637,32 @@
+     try std.testing.expectEqual(@as(usize, 4), try long.commit(gpa, &.{ 5, 6, 7, 8, 9 }, &.{}));
+     try std.testing.expectEqual(Reason.length, long.reason);
+ }
++
++test "framed thinking counts cumulative payload and leaves tool JSON alone" {
++    const a = std.testing.allocator;
++    var s = try Stream.init(a, .{
++        .id = "blocks",
++        .prompt = &.{1},
++        .max_new = 64,
++        .think_budget = 2,
++        .think_start = 91,
++        .think_end = 92,
++        .think_tool = 93,
++        .think_close = &.{ 92, 90, 94 },
++    });
++    defer s.deinit(a);
++
++    const first = [_]u32{ 90, 91, 5, 92, 90, 93, 7, 91, 8, 92 };
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&first));
++    try std.testing.expectEqual(first.len, try s.commit(a, &first, &.{}));
++    try std.testing.expectEqual(@as(u32, 1), s.block_thinking.used);
++
++    const second = [_]u32{ 90, 91, 6, 7, 8 };
++    try std.testing.expectEqual(@as(?usize, 3), s.thinkCut(&second));
++    try std.testing.expectEqual(@as(usize, 3), try s.commit(a, second[0..3], &.{}));
++    try std.testing.expect(s.cutsNext());
++    try std.testing.expectEqual(@as(u32, 92), try s.startClose(a));
++    _ = try s.commit(a, &.{ 92, s.popForce().?, s.popForce().?, 42 }, &.{});
++    try std.testing.expectEqual(@as(u32, 2), s.block_thinking.used);
++    try std.testing.expect(!s.cutsNext());
++}
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -233,16 +233,35 @@
+         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+-        if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+-        request.loop_stop = request.loop_guard and srv.config.loop_stop;
+-        if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+-            request.think_close = srv.think_close;
+-            request.think_end = srv.think_close_end;
++        if (srv.text.vtable.format == .inkling) {
++            const marks = @import("inkling_reply.zig").markers;
++            const total = request.max_tokens;
++            const reserve = @min(17232, total / 2);
++            // Reserve space for MODEL/THINK and END/MODEL/TEXT framing in the same completion.
++            const cap = @max(1, total -| reserve -| 5);
++            const format = f.get("response_format");
++            const format_type = if (format) |rf| rf.get("type") else null;
++            const custom_grammar = if (format_type) |v| v == .string and std.mem.eql(u8, v.string, "structural_tag") else false;
++            if (budget > 0 and total > 5 and !custom_grammar) {
++                request.think_budget = @intCast(@min(budget, @min(32768, cap)));
++                // A tool grammar chooses its own successor after the thinking block.
++                request.think_close = if (request.structure != null or input.tools.len > 0) srv.think_close[0..1] else srv.think_close;
++                request.think_end = srv.think_close_end;
++                request.think_start = srv.text.tokenId(marks.thinking) orelse return cx.refuse("Inkling tokenizer has no thinking marker");
++                request.think_tool = srv.text.tokenId(marks.tool_json);
++            }
++        } else {
++            if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
++            request.loop_stop = request.loop_guard and srv.config.loop_stop;
++            if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
++                if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
++                request.think_close = srv.think_close;
++                request.think_end = srv.think_close_end;
++            }
++            @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
++            // The answer quota is separate only on engines that enforce it.
++            if (srv.info.capability(.answer_limit)) @import("thinking_reserve.zig").apply(&request, srv.config.thinking_reserve, if (window > 0) window - n else std.math.maxInt(u32), srv.think_close_end);
+         }
+-        @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+-        // The answer quota is separate only on engines that enforce it.
+-        if (srv.info.capability(.answer_limit)) @import("thinking_reserve.zig").apply(&request, srv.config.thinking_reserve, if (window > 0) window - n else std.math.maxInt(u32), srv.think_close_end);
+     }
+     request.logprobs = input.logprobs;
+     request.prompt_logprobs = input.prompt_logprobs;
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -249,7 +249,14 @@
+             const template_images = templateImages(srv);
+             if (!template_images) log.line("warning: --vision: the chat template writes no image placeholder for an image part, so image requests will fail; serve with --chat-template naming a template that has an image path", .{});
+         }
+-        if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
++        if (text.vtable.format == .inkling) {
++            const marks = @import("inkling_reply.zig").markers;
++            const end = text.tokenId(marks.end) orelse return error.MissingInklingReplyMarker;
++            const model = text.tokenId(marks.model) orelse return error.MissingInklingReplyMarker;
++            const visible = text.tokenId(marks.text) orelse return error.MissingInklingReplyMarker;
++            srv.think_close = try a.dupe(u32, &.{ end, model, visible });
++            srv.think_close_end = end;
++        } else if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
+             const lead = try text.encode(a, "\n", false);
+             const trail = try text.encode(a, "\n\n", false);
+             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });

@@ -22,7 +22,7 @@ ExecStart=/usr/bin/docker run --cidfile=/home/obj/.local/state/gb10-vllm-cids/vl
     @TENSORFOLD_IMAGE@ tensorfold-native serve /models/inkling --name nokeepai/Inkling-2-Mini-Unbound \
     --host 0.0.0.0 --port 30000 --no-update-check --context 262144 --parallel 8 --kv-cache fp8 \
     --drafter /models/draft --prompt-cache-gib 2 --vision --thinking \
-    --max-tokens 50000 --temperature 0.6 --top-p 1.0 --top-k 0
+    --thinking-budget 32768 --max-tokens 50000 --temperature 0.6 --top-p 1.0 --top-k 0
 ExecStartPost=
 ExecStartPost=/home/obj/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh
 ExecStartPost=/usr/bin/bash /home/obj/.local/lib/inkling-tensorfold/gb10_service_ready.sh chat http://127.0.0.1:30000 nokeepai/Inkling-2-Mini-Unbound --deadline 720 --chat-probe-tokens 8 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4
