@@ -166,11 +166,18 @@ catalog "$guard" > "$run/guard.after"
 cmp -s "$run/bridge.before" "$run/bridge.after"
 cmp -s "$run/guard.before" "$run/guard.after"
 curl -fsS --max-time 30 -H 'Content-Type: application/json' \
-    --data '{"model":"nokeepai/Inkling-2-Mini-Unbound-none","messages":[{"role":"user","content":"Reply OK."}],"max_tokens":8,"temperature":0}' \
+    --data '{"model":"nokeepai/Inkling-2-Mini-Unbound-none","messages":[{"role":"user","content":"OK"}],"max_tokens":64,"temperature":0,"stream":false,"chat_template_kwargs":{"enable_thinking":false}}' \
     "$guard/v1/chat/completions" | jq -e '
-        .object == "chat.completion" and (.choices | length > 0)
-        and (.choices[0].message | ((.content // .reasoning_content // "") | length > 0))
-    ' > "$run/guard-smoke.ok"
+        {
+            object,
+            choices: (.choices | length),
+            finish_reason: .choices[0].finish_reason,
+            completion_tokens: .usage.completion_tokens,
+            text_present: (.choices[0].message | [.content, .reasoning_content, .reasoning] |
+                any(type == "string" and test("\\S")))
+        }
+    ' > "$run/guard-smoke.json"
+jq -e '.object == "chat.completion" and .choices > 0 and .text_present' "$run/guard-smoke.json" > "$run/guard-smoke.ok"
 for _ in {1..13}; do
     sample_memory
     neighbors > "$run/neighbors.after"
