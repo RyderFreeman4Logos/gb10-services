@@ -115,6 +115,7 @@ before="$(invoke "$unit")"
 [[ -n "$before" ]]
 install -d -m 700 "$(dirname "$bridge_drop")" "$(dirname "$bridge_source")"
 put "$profile/inkling_bridge.py" "$bridge_source"
+put "$profile/gb10_service_ready.sh" "$(dirname "$bridge_source")/gb10_service_ready.sh"
 
 rollback() {
     local rc=$?

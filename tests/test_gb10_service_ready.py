@@ -92,6 +92,30 @@ class TestGb10ServiceReadyChatProbe(unittest.TestCase):
         self.assertIn("reasoning_content", text)
         self.assertIn("msg.get('content')", text)
 
+    def test_chat_probe_uses_profile_token_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            curl = Path(tmp) / "curl"
+            curl.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  */v1/models) printf '{}';;\n"
+                "  *\\\"max_tokens\\\":\"$EXPECTED_TOKENS\",*)\n"
+                "    printf '%s' '{\"choices\":[{\"message\":{\"reasoning_content\":\"ok\"}}]}';;\n"
+                "  *) exit 1;;\n"
+                "esac\n"
+            )
+            curl.chmod(0o755)
+            for expected, options in (("2", []), ("8", ["--chat-probe-tokens", "8"])):
+                with self.subTest(expected=expected):
+                    result = subprocess.run(
+                        ["bash", str(READY), "chat", "http://127.0.0.1:9", "test-model", *options],
+                        env=os.environ | {"PATH": f"{tmp}:/usr/bin:/bin", "EXPECTED_TOKENS": expected},
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_disappeared_main_pid_fails_fast_with_container_evidence(self) -> None:
         result = _run_probe(0, "false")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

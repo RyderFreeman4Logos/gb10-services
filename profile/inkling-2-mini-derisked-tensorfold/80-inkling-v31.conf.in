@@ -25,5 +25,5 @@ ExecStart=/usr/bin/docker run --cidfile=/home/obj/.local/state/gb10-vllm-cids/vl
     --max-tokens 50000 --temperature 0.6 --top-p 1.0 --top-k 0
 ExecStartPost=
 ExecStartPost=/home/obj/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh
-ExecStartPost=/home/obj/.local/bin/gb10_service_ready.sh chat http://127.0.0.1:30000 nokeepai/Inkling-2-Mini-Unbound --deadline 720 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4
+ExecStartPost=/usr/bin/bash /home/obj/.local/lib/inkling-tensorfold/gb10_service_ready.sh chat http://127.0.0.1:30000 nokeepai/Inkling-2-Mini-Unbound --deadline 720 --chat-probe-tokens 8 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4
 ExecStartPost=-/usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/bash --noprofile --norc /home/obj/.local/bin/gb10_retain_container_inspect.sh --snapshot-live --container vllm-aeon-ultimate-uncensored-nvfp4 --cidfile /home/obj/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid --output %t/gb10-memory-guardian/last-aeon-ultimate-uncensored-nvfp4-inspect.json

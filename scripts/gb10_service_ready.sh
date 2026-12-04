@@ -7,6 +7,7 @@
 #
 # Usage:
 #   gb10_service_ready.sh <kind> <url> <model> [--models-url URL] [--deadline SECS]
+#                        [--chat-probe-tokens COUNT]
 #     [--unit UNIT --container CONTAINER]
 #
 # kind:   chat | embedding | rerank
@@ -25,6 +26,7 @@ MODELS_URL="$BASE_URL/v1/models"
 DEADLINE=2200
 PROBE_INTERVAL=5
 PROBE_TIMEOUT=30
+CHAT_PROBE_TOKENS=2
 UNIT=""
 CONTAINER=""
 
@@ -32,11 +34,17 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --models-url)   MODELS_URL="$2"; shift 2;;
     --deadline)     DEADLINE="$2"; shift 2;;
+    --chat-probe-tokens) CHAT_PROBE_TOKENS="$2"; shift 2;;
     --unit)         UNIT="$2"; shift 2;;
     --container)    CONTAINER="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; shift;;
   esac
 done
+
+if ! [[ "$CHAT_PROBE_TOKENS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--chat-probe-tokens must be a positive integer" >&2
+  exit 1
+fi
 
 if { [ -n "$UNIT" ] && [ -z "$CONTAINER" ]; } ||
    { [ -z "$UNIT" ] && [ -n "$CONTAINER" ]; }; then
@@ -105,7 +113,7 @@ while [ $(( $(date +%s) - START_EPOCH )) -lt "$DEADLINE" ]; do
     chat)
       resp=$(curl -fsS --max-time "$PROBE_TIMEOUT" \
         -H 'Content-Type: application/json' \
-        -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"max_tokens\":2,\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
+        -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"max_tokens\":$CHAT_PROBE_TOKENS,\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
         "$BASE_URL/v1/chat/completions" 2>/dev/null || true)
       # Reasoning models can put tokens in reasoning_* with empty content.
       if echo "$resp" | python3 -c "
