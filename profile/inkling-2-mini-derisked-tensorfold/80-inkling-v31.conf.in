@@ -11,16 +11,17 @@ MemoryMax=67G
 MemorySwapMax=0
 Restart=on-failure
 ExecCondition=
+ExecStartPre=-/usr/bin/python3 /home/obj/.local/lib/inkling-tensorfold/evict-pooling-weight-cache.py
 ExecStart=
 ExecStart=/usr/bin/docker run --cidfile=/home/obj/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid --name vllm-aeon-ultimate-uncensored-nvfp4 \
     --cgroup-parent app.slice --gpus all --ipc host -p 127.0.0.1:30000:30000 \
     --mount type=bind,src=/home/obj/models/hf/Inkling-2-Mini-Derisked-c352150a,dst=/models/inkling,readonly \
     --mount type=bind,src=/home/obj/models/hf/Inkling-2-Mini-DFlash2-4f9088e,dst=/models/draft,readonly \
     --ulimit memlock=-1 --ulimit stack=67108864 --memory-swappiness 0 --memory 67g --memory-swap 67g --oom-score-adj 800 \
-    -e TENSORFOLD_MEMORY_RESERVE_GIB=7 -e TF_REASONING_FIELD=reasoning_content \
+    -e TENSORFOLD_MEMORY_RESERVE_GIB=3.5 -e TF_REASONING_FIELD=reasoning_content \
     -e TF_INKLING2_ATTN_FP8=0 -e TF_INKLING2_PREFILL_TC=0 -e TF_INKLING2_ATTN_FP8_TC=0 \
     @TENSORFOLD_IMAGE@ tensorfold-native serve /models/inkling --name nokeepai/Inkling-2-Mini-Unbound \
-    --host 0.0.0.0 --port 30000 --no-update-check --context 262144 --parallel 3 --kv-cache fp8 \
+    --host 0.0.0.0 --port 30000 --no-update-check --context 299008 --parallel 8 --kv-cache fp8 \
     --drafter /models/draft --prompt-cache-gib 2 --vision --thinking \
     --thinking-budget 32768 --max-tokens 50000 --temperature 0.6 --top-p 1.0 --top-k 0
 ExecStartPost=

@@ -116,6 +116,7 @@ before="$(invoke "$unit")"
 install -d -m 700 "$(dirname "$bridge_drop")" "$(dirname "$bridge_source")"
 put "$profile/inkling_bridge.py" "$bridge_source"
 put "$profile/gb10_service_ready.sh" "$(dirname "$bridge_source")/gb10_service_ready.sh"
+put "$profile/evict-pooling-weight-cache.py" "$(dirname "$bridge_source")/evict-pooling-weight-cache.py"
 
 rollback() {
     local rc=$?
@@ -158,9 +159,9 @@ systemctl --user restart "$bridge_unit"
 life start --reset-failed
 wait_ready tensorfold
 get "$engine/health" | jq -e --arg model "$model" \
-    'select(.status == "ok" and .model == $model and .max_batch_size == 3) | {status,model,max_batch_size,backend,version,memory}' > "$run/health.json"
+    'select(.status == "ok" and .model == $model and .max_batch_size == 8) | {status,model,max_batch_size,backend,version,memory}' > "$run/health.json"
 get "$engine/v1/models" | jq -e --arg model "$model" \
-    '.data[] | select(.id == $model and .max_model_len >= 262144) | {id,max_model_len}' > "$run/context.json"
+    '.data[] | select(.id == $model and .max_model_len == 299008) | {id,max_model_len}' > "$run/context.json"
 catalog "$bridge" > "$run/bridge.after"
 catalog "$guard" > "$run/guard.after"
 cmp -s "$run/bridge.before" "$run/bridge.after"
