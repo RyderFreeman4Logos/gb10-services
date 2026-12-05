@@ -136,6 +136,26 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(json.loads(raw)["tokens"], [42])
             self.assertEqual(calls[-1][1]["model"], bridge.CANONICAL)
 
+    def test_legacy_medium_uses_inkling_max_on_both_generation_routes(self):
+        with self.backend("tensorfold") as (port, calls):
+            for path, effort_field in (
+                (bridge.CHAT, {"reasoning_effort": "medium"}),
+                (bridge.RESPONSES, {"reasoning": {"effort": "medium"}}),
+            ):
+                with self.subTest(path=path):
+                    self.request(port, path, "POST", {
+                        "model": bridge.LEGACY + "-medium",
+                        **effort_field,
+                        **dict(zip(bridge.OLD_GUARD_FIELDS, bridge.OLD_GUARD_SAMPLING["medium"])),
+                    })
+                    _, legacy_payload = calls[-1]
+                    self.request(port, path, "POST", {
+                        "model": bridge.CANONICAL + "-max",
+                        **effort_field,
+                    })
+                    _, max_payload = calls[-1]
+                    self.assertEqual(legacy_payload, max_payload)
+
     def test_default_backend_keeps_sglang_metadata_and_request_contract(self):
         with self.backend() as (port, calls):
             _, raw = self.request(port, "/v1/models")

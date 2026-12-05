@@ -11,12 +11,14 @@ CANONICAL = "nokeepai/Inkling-2-Mini-Unbound"
 RUNBOOK_ALIAS = "inkling-2-mini-uncensored"
 LEGACY = "abliterated-qwen-latest-27b"
 LEGACY_RAW = ("aeon", "aeon-ultimate", f"{LEGACY}-nvfp4")
+LEGACY_ALIAS_EFFORTS = {f"{LEGACY}-{effort}": effort for effort in ("none", "low", "medium")}
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 MODELS = {
     CANONICAL: None,
     RUNBOOK_ALIAS: None,
     **dict.fromkeys(LEGACY_RAW),
-    **{f"{LEGACY}-{effort}": effort for effort in ("none", "low", "medium")},
+    **LEGACY_ALIAS_EFFORTS,
+    f"{LEGACY}-medium": "max",
     **{f"{CANONICAL}-{effort}": effort for effort in EFFORTS},
 }
 # Exact samples injected by the old guard for its three fixed Qwen aliases.
@@ -83,7 +85,7 @@ def normalize(body, path):
         and type(thinking_budget) is int and thinking_budget == 0
     )
     if legacy_model:
-        old_profile = MODELS.get(model) or native_effort or effort
+        old_profile = LEGACY_ALIAS_EFFORTS.get(model) or native_effort or effort
         if old_profile is None and template.get("enable_thinking", thinking) is False:
             old_profile = "none"
         if (
