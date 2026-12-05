@@ -20,7 +20,7 @@ ExecStart=/usr/bin/docker run --cidfile=/home/obj/.local/state/gb10-vllm-cids/vl
     -e TENSORFOLD_MEMORY_RESERVE_GIB=7 -e TF_REASONING_FIELD=reasoning_content \
     -e TF_INKLING2_ATTN_FP8=0 -e TF_INKLING2_PREFILL_TC=0 -e TF_INKLING2_ATTN_FP8_TC=0 \
     @TENSORFOLD_IMAGE@ tensorfold-native serve /models/inkling --name nokeepai/Inkling-2-Mini-Unbound \
-    --host 0.0.0.0 --port 30000 --no-update-check --context 262144 --parallel 8 --kv-cache fp8 \
+    --host 0.0.0.0 --port 30000 --no-update-check --context 262144 --parallel 3 --kv-cache fp8 \
     --drafter /models/draft --prompt-cache-gib 2 --vision --thinking \
     --thinking-budget 32768 --max-tokens 50000 --temperature 0.6 --top-p 1.0 --top-k 0
 ExecStartPost=

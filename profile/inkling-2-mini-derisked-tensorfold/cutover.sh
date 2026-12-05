@@ -149,7 +149,7 @@ trap rollback EXIT
 trap 'exit 1' HUP INT TERM
 life stop
 sample_memory
-# Allow for the eight private windows and the still-running pooling models.
+# Allow for the private windows and the still-running pooling models.
 awk '/^MemAvailable:/ {exit !($2 >= 67 * 1024 * 1024)}' /proc/meminfo
 put "$run/target.conf" "$drop"
 put "$profile/80-tensorfold-bridge.conf" "$bridge_drop"
@@ -158,7 +158,7 @@ systemctl --user restart "$bridge_unit"
 life start --reset-failed
 wait_ready tensorfold
 get "$engine/health" | jq -e --arg model "$model" \
-    'select(.status == "ok" and .model == $model and .max_batch_size == 8) | {status,model,max_batch_size,backend,version,memory}' > "$run/health.json"
+    'select(.status == "ok" and .model == $model and .max_batch_size == 3) | {status,model,max_batch_size,backend,version,memory}' > "$run/health.json"
 get "$engine/v1/models" | jq -e --arg model "$model" \
     '.data[] | select(.id == $model and .max_model_len >= 262144) | {id,max_model_len}' > "$run/context.json"
 catalog "$bridge" > "$run/bridge.after"

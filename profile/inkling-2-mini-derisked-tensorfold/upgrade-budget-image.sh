@@ -159,7 +159,7 @@ put_drop "$run/target.conf"
 systemctl --user daemon-reload
 life start --reset-failed
 wait_ready target
-get "$engine/health" | jq -e --arg model "$model" 'select(.status == "ok" and .model == $model and .max_batch_size == 8) | {status, model, max_batch_size, backend, version}' > "$run/health.json"
+get "$engine/health" | jq -e --arg model "$model" 'select(.status == "ok" and .model == $model and .max_batch_size == 3) | {status, model, max_batch_size, backend, version}' > "$run/health.json"
 get "$engine/v1/models" | jq -e --arg model "$model" '.data[] | select(.id == $model and .max_model_len >= 262144) | {id, max_model_len}' > "$run/context.json"
 check_routes ready
 python3 "$profile/budget-probe.py" --engine "$engine" --guard "$guard" --responses > "$run/budget-probe.json"
