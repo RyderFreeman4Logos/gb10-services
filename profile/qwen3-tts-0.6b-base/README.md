@@ -153,6 +153,46 @@ requests received `429` before the job-count cap. Server RSS peaked at
 408.0 MiB for this test. Both queues drained to zero waiting bytes.
 These figures cover the isolated mock server, including the HTTP runtime.
 
-Admissible #144 evidence still requires a real authorized deployment
-candidate, an isolated real-model synthesis check including both languages
-and modes, consumer access, and before/after production measurements.
+## Local real-model verification
+
+An independent rootless Docker build used the exact
+`5c098c29ec1117f168d4ed17b767885a70c87eb5` profile on `linux/amd64`.
+The hash-locked install passed
+`pip check`. With `--network none`, an 8 GiB memory cap and zero swap, the
+container reached readiness in 11.2 seconds and returned `401` without a bearer
+token. A separate authorized loopback test used the same image and pinned
+weights with pod2notion `af456c6` and md2audio `99a567c`. It produced a
+0.936-second MP3 in 29.38 seconds. Replay succeeded after the container stopped.
+
+The following synthetic requests used the exact service code and md2audio
+`99a567c` in isolated BF16 runs on an Intel Core i9-12900H.
+All successful responses were native 24 kHz mono PCM16 WAV. English references
+were 24 kHz and the Mandarin reference was 22.05 kHz.
+
+| Reference → target | Mode | Reference (s) | Synthesis (s) | WAV (s) |
+| --- | --- | ---: | ---: | ---: |
+| English → English | x-vector | 4.804 | 15.259 | 0.480 |
+| English → English | ICL | 5.070 | 201.362 | 0.560 |
+| English → Chinese | x-vector | 4.804 | 18.348 | 0.880 |
+| English → Chinese | ICL | 5.070 | 209.153 | 0.720 |
+| Mandarin → English | x-vector | 5.049 | 36.470 | 0.640 |
+
+Two Mandarin → English ICL requests reached the client deadline with no audio
+delivered. The 13.563-second reference reached the 310-second deadline. The
+5.049-second reference reached the 600-second deadline. Both used matched
+transcripts. The final inference outcome was unknown in each case.
+
+| BF16 scope | Cgroup peak (GiB) | Process RSS peak (GiB) | Min. host MemAvailable (GiB) |
+| --- | ---: | ---: | ---: |
+| Four English-reference cases and first reverse ICL attempt | 2.15 | 2.91 | 13.42 |
+| Short reverse ICL attempt | 6.15 | 7.51 | 10.60 |
+| Reverse x-vector | 2.50 | 2.91 | 15.35 |
+
+Each scope used a four-core CPU quota, an 8 GiB memory cap and zero swap.
+Warm checkpoint pages can count toward process RSS and be charged outside
+the cgroup. No GB10 or other LAN host was used.
+
+Arm64 execution and production throughput are untested. Production rollout
+remains pending under [#144](https://github.com/RyderFreeman4Logos/gb10-services/issues/144).
+It requires an approved deployment target, authorized consumer access, and
+before/after production measurements for the selected topology.
