@@ -1,0 +1,33 @@
+[Unit]
+Description=Private Qwen3-TTS 0.6B Base speech candidate
+Requires=docker.service
+After=docker.service
+StartLimitIntervalSec=1800
+StartLimitBurst=2
+
+[Service]
+Type=exec
+UMask=0077
+Environment=DOCKER_HOST=unix://%t/docker.sock
+EnvironmentFile=%h/.config/gb10/qwen3-tts/service.env
+RuntimeDirectory=gb10-qwen3-tts
+RuntimeDirectoryMode=0700
+MemoryMax=256M
+MemorySwapMax=0
+TimeoutStartSec=360
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=60
+ExecStartPre=/usr/bin/bash -ec '[[ "$$1" =~ ^sha256:[0-9a-f]{64}$ ]]' _ ${QWEN_TTS_IMAGE}
+ExecStartPre=%h/.local/bin/gb10_check_mem_available.sh 13
+ExecStart=/usr/bin/docker run --rm --init --pull=never --name gb10-qwen3-tts-0.6b-base \
+  --cidfile=%t/gb10-qwen3-tts/container.cid \
+  --cgroup-parent app.slice --cgroupns private --memory 8g --memory-swap 8g --cpus 4 --pids-limit 256 \
+  --network bridge --publish 127.0.0.1:18017:8080 \
+  --read-only --ulimit core=0:0 --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
+  --mount type=bind,src=%h/models/Qwen--Qwen3-TTS-12Hz-0.6B-Base--5d83992436eae1d760afd27aff78a71d676296fc,dst=/model,readonly \
+  --mount type=bind,src=%h/.config/gb10/qwen3-tts/bearer,dst=/run/tts-bearer,readonly \
+  ${QWEN_TTS_IMAGE}
+ExecStartPost=/usr/bin/bash -ec 'for ((i=0; i<150; i++)); do if [[ -s "$$1" ]] && [[ "$$(/usr/bin/docker inspect --type container --format "{{.State.Health.Status}}" "$$(< "$$1")" 2>/dev/null)" = healthy ]]; then exit 0; fi; sleep 2; done; exit 1' _ %t/gb10-qwen3-tts/container.cid
+ExecStopPost=-/usr/bin/bash -ec 'if [[ -s "$$1" ]]; then dubbing_cid="$$(< "$$1")"; [[ "$$dubbing_cid" =~ ^[0-9a-f]{64}$$ ]]; /usr/bin/docker stop --time 15 "$$dubbing_cid"; fi' _ %t/gb10-qwen3-tts/container.cid
