@@ -329,16 +329,46 @@ if [[ "$TEST_MODE" != "1" ]]; then
     done
 fi
 
-# Start streaming nvidia-smi as a coproc so we avoid fork/exec per sample.
-# --loop-ms=1000 makes nvidia-smi emit one CSV line every second. The coproc
-# stdin (${NVS[1]}) is unused; we only consume stdout (${NVS[0]}).
-if [[ "$TEST_MODE" != "1" ]]; then
+read_gpu_stream() {
+    # The observer can run slower than the producer. Bound both the startup
+    # wait and drain work, keeping the last valid reading in the current or
+    # previous UTC second. Older queued data must never masquerade as live.
+    local fd="$1" line stamp values current previous now="" i timeout=0.5
+    local field='([0-9]+([.][0-9]+)?|N/A|\[N/A\])'
+    local row="^ *$field, *$field, *$field, *$field$"
+    for ((i = 0; i < 32; i++)); do
+        IFS= read -r -n 256 -t "$timeout" -u "$fd" line || break
+        if [[ "$now" != "$EPOCHSECONDS" ]]; then
+            now=$EPOCHSECONDS
+            TZ=UTC0 printf -v current '%(%Y/%m/%d %H:%M:%S)T' "$now"
+            TZ=UTC0 printf -v previous '%(%Y/%m/%d %H:%M:%S)T' "$((now - 1))"
+            timeout=0.002
+        fi
+        stamp="${line%%,*}"
+        values="${line#*,}"
+        values="${values//\[Not Supported\]/N/A}"
+        [[ "$stamp" == "$current".[0-9][0-9][0-9] ||
+           "$stamp" == "$previous".[0-9][0-9][0-9] ]] || continue
+        [[ "$values" =~ $row ]] || continue
+        IFS=', ' read -r gpu_temp gpu_power gpu_util gpu_clock <<< "$values"
+    done
+}
+
+# Keep a single producer and its own timestamp, even across observer overruns.
+gpu_fd=""
+if (( ! TEST_MODE )) && command -v nvidia-smi >/dev/null; then
     coproc NVS {
+        exec {csv_writer_fd}>&-
+        export TZ=UTC0 LC_ALL=C
         exec nvidia-smi \
-            --query-gpu=temperature.gpu,power.draw,utilization.gpu,clocks.gr \
+            --query-gpu=timestamp,temperature.gpu,power.draw,utilization.gpu,clocks.gr \
             --format=csv,noheader,nounits \
             --loop-ms="$GPU_LOOP_MS" 2>/dev/null
     }
+    # Bash unsets coprocess descriptors on exit. Keep a stable read end.
+    if [[ -n "${NVS[0]:-}" ]]; then
+        exec {gpu_fd}<&"${NVS[0]}"
+    fi
 fi
 prev_vm_counters=$(read_vm_counters)
 IFS=, read -r prev_swap_in prev_swap_out <<< "$prev_vm_counters"
@@ -434,15 +464,13 @@ while true; do
         done
     fi
 
-    # GPU: read latest line from coproc (non-blocking, 0.5s timeout). If the
-    # stream stalled or nvidia-smi died, we fall back to N/A for this sample
-    # and continue — log continuity > per-sample GPU readings.
+    # Missing, stalled or stale GPU telemetry must not interrupt the host log.
     gpu_temp="N/A"; gpu_power="N/A"; gpu_util="N/A"; gpu_clock="N/A"
     if [[ "$TEST_MODE" == "1" ]]; then
         gpu_line="${SYSMON_GPU_LINE:-N/A, N/A, N/A, N/A}"
         IFS=', ' read -r gpu_temp gpu_power gpu_util gpu_clock <<< "$gpu_line"
-    elif read -t 0.5 -u "${NVS[0]}" gpu_line 2>/dev/null; then
-        IFS=', ' read -r gpu_temp gpu_power gpu_util gpu_clock <<< "$gpu_line"
+    elif [[ -n "$gpu_fd" ]]; then
+        read_gpu_stream "$gpu_fd"
     fi
 
     # Top RSS processes. Store process-name dictionary IDs in the hot CSV and

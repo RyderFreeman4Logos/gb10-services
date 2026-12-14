@@ -201,7 +201,9 @@ class SysmonFixtureTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _run(self, extra_env: dict[str, str] | None = None) -> Path:
+    def _run(
+        self, extra_env: dict[str, str] | None = None, *, script: Path = SCRIPT
+    ) -> Path:
         env = os.environ.copy()
         env.update(
             {
@@ -219,7 +221,7 @@ class SysmonFixtureTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         subprocess.run(
-            ["bash", str(SCRIPT), "--test-only"],
+            ["bash", str(script), "--test-only"],
             cwd=ROOT,
             env=env,
             check=True,
@@ -233,6 +235,67 @@ class SysmonFixtureTests(unittest.TestCase):
     def _rows(logfile: Path) -> list[dict[str, str]]:
         with logfile.open(newline="") as handle:
             return list(csv.DictReader(handle))
+
+    def _stream_gpu(self, producer: str) -> list[str]:
+        # Use the real coprocess and reader with a fixture clock, proc and sysfs.
+        script = self.root / "sysmon.sh"
+        source = SCRIPT.read_text()
+        self.assertEqual(source.count("GPU_LOOP_MS="), 1)
+        source = source.replace("GPU_LOOP_MS=", "TEST_MODE=0\nGPU_LOOP_MS=")
+        script.write_text(source.replace("/sys/class/", f"{self.root}/sys/class/"))
+        writer = SCRIPT.with_name("sysmon_csv_writer.py")
+        (self.root / writer.name).symlink_to(writer)
+        smi = self.fake_bin / "nvidia-smi"
+        smi.write_text(
+            "#!/bin/bash\n"
+            "printf -v stamp '%(%Y/%m/%d %H:%M:%S)T.000' -1\n"
+            + producer + "\n"
+        )
+        smi.chmod(0o755)
+        env = {"SYSMON_MAX_SAMPLES": "1", "TZ": "PST8PDT"}
+        rows = self._rows(self._run(env, script=script))
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn(None, rows[0])
+        self.assertEqual(rows[0]["memory_some_avg10"], "1.23")
+        return [rows[0][key] for key in V4_COLUMNS[18:22]]
+
+    def test_gpu_stream_drains_backlog_and_keeps_latest_valid_row(self) -> None:
+        readings = self._stream_gpu(
+            'if [[ "$1" != "--query-gpu=timestamp,temperature.gpu,power.draw,utilization.gpu,clocks.gr" ]]; then\n'
+            '    printf "80, 80, 80, 800\\n64, 113.25, 72, 1800\\n"\n'
+            '    exec sleep 0.7\n'
+            'fi\n'
+            'echo "2000/01/01 00:00:00.000, 80, 80, 80, 800"\n'
+            'echo "$stamp, 55, 90, 15, 1200"\n'
+            'echo "$stamp, 64, 113.25, 72, 1800"\n'
+            'echo "$stamp, 99, 99, 99, 99, extra"\n'
+            'echo "unrelated diagnostic"\n'
+            'exec sleep 0.7'
+        )
+        self.assertEqual(readings, ["64", "113.25", "72", "1800"])
+
+    def test_gpu_stream_rejects_stale_and_future_samples(self) -> None:
+        readings = self._stream_gpu(
+            'echo "2000/01/01 00:00:00.000, 80, 80, 80, 800"\n'
+            'echo "2099/01/01 00:00:00.000, 90, 90, 90, 900"\n'
+            'exec sleep 0.7'
+        )
+        self.assertEqual(readings, ["N/A"] * 4)
+
+    def test_gpu_stream_stall_does_not_block_sampling_or_writer_shutdown(self) -> None:
+        self.assertEqual(self._stream_gpu("exec sleep 30"), ["N/A"] * 4)
+
+    def test_gpu_stream_limits_drain_and_preserves_supported_fields(self) -> None:
+        readings = self._stream_gpu(
+            'for ((i=1; i<=64; i++)); do\n'
+            '    echo "$stamp, 60, [Not Supported], $i, 1200"\n'
+            'done\n'
+            'exec sleep 0.7'
+        )
+        self.assertEqual(readings, ["60", "N/A", "32", "1200"])
+
+    def test_gpu_stream_exit_preserves_other_telemetry(self) -> None:
+        self.assertEqual(self._stream_gpu("exit 127"), ["N/A"] * 4)
 
     def _assert_pressure_unavailable(self, row: dict[str, str]) -> None:
         self.assertEqual(
