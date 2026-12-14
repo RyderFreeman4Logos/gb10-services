@@ -58,7 +58,7 @@ class Backend(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         payload = json.loads(self.rfile.read(length)) if length else None
         self.server.calls.append((self.path, payload))
-        if self.server.model == bridge.QWEN4 and self.path == bridge.CHAT:
+        if self.server.model in (bridge.QWEN4, bridge.AEON4) and self.path == bridge.CHAT:
             if payload.get("stream"):
                 self.send(QWEN4_SSE, "text/event-stream; charset=utf-8")
             else:
@@ -92,6 +92,8 @@ class BridgeTest(unittest.TestCase):
         with serve(ThreadingHTTPServer(("127.0.0.1", 0), Backend)) as upstream:
             upstream.calls = []
             upstream.model = bridge.QWEN4 if kind and kind[0] == "qwen4" else bridge.CANONICAL
+            if kind and kind[0] == "aeon4":
+                upstream.model = bridge.AEON4
             server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", upstream.server_port, 2, *kind)
             with serve(server) as server:
                 yield server.server_port, upstream.calls
@@ -194,6 +196,35 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(payload["thinking_token_budget"], 50000)
             self.assertNotIn("thinking_budget", payload)
             self.assertNotIn("max_tokens", payload)
+
+    def test_aeon4_identity_budget_and_aliases(self):
+        with self.backend("aeon4", 393216, None, 400000) as (port, calls):
+            _, raw = self.request(port, "/v1/models")
+            cards = json.loads(raw)["data"]
+            self.assertEqual({c["root"] for c in cards}, {bridge.AEON4})
+            self.assertEqual({c["id"] for c in cards}, {bridge.AEON4, *bridge.QWEN4_MODELS})
+            _, raw = self.request(port, "/get_model_info")
+            self.assertEqual(json.loads(raw)["served_model_name"], bridge.AEON4)
+            for name in (bridge.AEON4, bridge.QUALITY_MODEL, bridge.LEGACY + "-none", bridge.EXPERIMENT_MODEL):
+                self.request(port, bridge.CHAT, "POST", {
+                    "model": name, "messages": [{"role": "user", "content": "test"}],
+                    "temperature": 0.3, "max_tokens": 129, "extra_body": {"enable_thinking": False},
+                })
+                self.assertEqual(calls[-2][1]["model"], bridge.AEON4)
+                self.assertEqual(calls[-1][1]["model"], bridge.AEON4)
+                raw = name == bridge.EXPERIMENT_MODEL
+                self.assertEqual(calls[-1][1]["max_tokens"], 129 if raw else 393215)
+                self.assertEqual(calls[-1][1]["temperature"], 0.3 if raw else 1.0)
+                self.assertEqual(calls[-1][1].get("thinking_token_budget"), None if raw else 262143)
+            self.request(port, "/v1/tokenize", "POST", {"model": bridge.QWEN4, "prompt": "x"})
+            self.assertEqual(calls[-1][1]["model"], bridge.AEON4)
+        with self.backend("qwen4") as (port, _):
+            self.request(port, bridge.CHAT, "POST", {"model": bridge.AEON4}, expected=404)
+
+    def test_aeon4_requires_bounded_pool(self):
+        for budget in (None, -1, 1048576, bridge.POOL_BUDGET + 1):
+            with self.assertRaises(ValueError):
+                bridge.make_server("127.0.0.1", 0, "127.0.0.1", 1, 1, "aeon4", 1048576, None, budget)
 
     def test_qwen4_catalog_preserves_old_names_and_publishes_real_limits(self):
         for configured in (262144, 327680, 524288):

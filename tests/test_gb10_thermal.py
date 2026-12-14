@@ -39,6 +39,24 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(cmd[-1], t.NAME)
         self.assertIn("ai.nokeep.gb10.profile", cmd[-2])
 
+    def test_aeon4_only_matches_exact_text_argv(self):
+        self.container[4] = "aeon4-nvfp4"
+        self.inspect.return_value = json.dumps(self.container)
+        with self.assertRaises(ValueError):
+            t.target()
+        self.container[5] = [
+            "serve",
+            "/models/aeon4",
+            "--served-model-name",
+            "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4",
+        ]
+        self.inspect.return_value = json.dumps(self.container)
+        self.assertEqual(t.target(), ID)
+        self.container[4] = "qwen4-nvfp4"
+        self.inspect.return_value = json.dumps(self.container)
+        with self.assertRaises(ValueError):
+            t.target()
+
     def test_original_tensorfold(self):
         (self.proc / "comm").write_text("tensorfold-nati\n")
         self.container[3:] = [

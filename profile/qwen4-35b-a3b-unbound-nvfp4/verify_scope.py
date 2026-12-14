@@ -19,6 +19,14 @@ ARGS = [
     "--served-model-name",
     "nokeepai/Qwen4-35B-A3B-Unbound",
 ]
+LABEL = "qwen4-nvfp4"
+AEON_IMAGE = "ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:f743480083e38451fa7e8c4601436142e65bc402bd5e5cd8f6481f8163b415b1"
+AEON_ARGS = [
+    "serve",
+    "/models/aeon4",
+    "--served-model-name",
+    "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4",
+]
 LIMIT = 71 * 2**30
 PROC = Path("/proc")
 CGROUP = Path("/sys/fs/cgroup")
@@ -70,7 +78,7 @@ def identity():
         or type(pid) is not int
         or pid <= 1
         or not started
-        or profile != [IMAGE, "vllm", "qwen4-nvfp4", ARGS, LIMIT, LIMIT]
+        or profile != [IMAGE, "vllm", LABEL, ARGS, LIMIT, LIMIT]
     ):
         raise ValueError("Qwen4 Docker identity or memory limit changed")
     unit = f"docker-{cid}.scope"
@@ -123,11 +131,14 @@ def verify(bind):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--aeon4", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--bind", action="store_true")
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--await-container", action="store_true")
     args = parser.parse_args()
+    if args.aeon4:
+        LABEL, ARGS, IMAGE = "aeon4-nvfp4", AEON_ARGS, AEON_IMAGE
     if args.await_container:
         await_container()
     else:

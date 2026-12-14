@@ -1,0 +1,159 @@
+{
+  "files": {
+    ".gitattributes": {
+      "git_blob_sha1": "9976b689a17618b77af476f3a49e7a6dc9c21768",
+      "sha256": "59d2664b3cd4875b0fecb001ab27a6e0525ce28ea5f0003efaf61e5cca1b4afd",
+      "size": 1646
+    },
+    "LICENSE": {
+      "git_blob_sha1": "f938136e3adacfd92be087f6e113b5d6d97f678f",
+      "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+      "size": 11544
+    },
+    "README-tokenizer.md": {
+      "git_blob_sha1": "109b640233124ac245ae381c287fe2cbb6dbda92",
+      "sha256": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75",
+      "size": 7431
+    },
+    "README.md": {
+      "git_blob_sha1": "45e720605528f8ec7fcdb2e9655542474332cc75",
+      "sha256": "8eb9d293e4541a70dc09a80158608de6c21e3d5cda138db509fc799685a4ac6b",
+      "size": 17287
+    },
+    "assets/share-1200x630.jpg": {
+      "sha256": "c9f8a81a2b5fe523f1ca502b0ca9360ce49c1f9dc924d3064322bbb4c6489750",
+      "size": 265373
+    },
+    "config.json": {
+      "git_blob_sha1": "d57e3e99d5d4bb27741a66d914aa2656ed86fa09",
+      "sha256": "57ea367ec9027b579c9513e30c771933bd1f3ff1f6677dbd22d15b7e62234278",
+      "size": 84671
+    },
+    "configuration.json": {
+      "git_blob_sha1": "d2e70990713c4a50ee19edb60b99d85c658bea95",
+      "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa",
+      "size": 29
+    },
+    "encoding_qwen4.py": {
+      "git_blob_sha1": "ab094b2bfaa3c499007664ae8722eeaac3740ed6",
+      "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+      "size": 32745
+    },
+    "generation_config.json": {
+      "git_blob_sha1": "8fd7f7dbbded6006f8dd45e83fca0bafe48f4a04",
+      "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+      "size": 201
+    },
+    "hf_quant_config.json": {
+      "git_blob_sha1": "80a0bfda4f6fc734f602e77525d9247d926c37ac",
+      "sha256": "3b030109bbf2232e9b8be2fbc534369feaed64ccbb3a197146b16b75c18b0fd6",
+      "size": 56269
+    },
+    "model-mtp.safetensors": {
+      "sha256": "20d5865f53dcc88d0f7f8eeff401bd7ed332e560420a0b02cfbc19e3aa8cf046",
+      "size": 1717253280
+    },
+    "model-ngram-00001-of-00010.safetensors": {
+      "sha256": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+      "size": 3840087952
+    },
+    "model-ngram-00002-of-00010.safetensors": {
+      "sha256": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+      "size": 3840087968
+    },
+    "model-ngram-00003-of-00010.safetensors": {
+      "sha256": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+      "size": 3840087968
+    },
+    "model-ngram-00004-of-00010.safetensors": {
+      "sha256": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+      "size": 3840087968
+    },
+    "model-ngram-00005-of-00010.safetensors": {
+      "sha256": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+      "size": 3840087968
+    },
+    "model-ngram-00006-of-00010.safetensors": {
+      "sha256": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+      "size": 3840087968
+    },
+    "model-ngram-00007-of-00010.safetensors": {
+      "sha256": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+      "size": 3840087968
+    },
+    "model-ngram-00008-of-00010.safetensors": {
+      "sha256": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+      "size": 3840087968
+    },
+    "model-ngram-00009-of-00010.safetensors": {
+      "sha256": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+      "size": 3840087976
+    },
+    "model-ngram-00010-of-00010.safetensors": {
+      "sha256": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+      "size": 3840087976
+    },
+    "model-ngram-extra.safetensors": {
+      "sha256": "15c49a73ddea94af7d6e3b7ef0c343caddbbb25de974417b56a08634f04cbf4b",
+      "size": 2560058664
+    },
+    "model-q-model-00001-of-00003.safetensors": {
+      "sha256": "8393a829eec388721e063b850f76039d3a3a9c6fa1069cc95dd03d28d0dcb37d",
+      "size": 10006502208
+    },
+    "model-q-model-00002-of-00003.safetensors": {
+      "sha256": "e3d805dab3e4928a5cc6fa89556c173bac3deefda339d2ed0ed7c120b3e3748e",
+      "size": 10008131312
+    },
+    "model-q-model-00003-of-00003.safetensors": {
+      "sha256": "afb46a8050443b1a1073b9ea07c0306d5d1e8049ed4f7843c4692dcd827a4feb",
+      "size": 3246324680
+    },
+    "model.safetensors.index.json": {
+      "sha256": "d09f0aabd37bb2fc7a669e53004cb320cfdd463cb6b29b7ce58b097543365cd9",
+      "size": 14739845
+    },
+    "preprocessor_config.json": {
+      "git_blob_sha1": "5193406987c561d139035b002868f738fa857545",
+      "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+      "size": 476
+    },
+    "processing_qwen4.py": {
+      "git_blob_sha1": "19d817396734e30033ec18022359490cedc1b7bb",
+      "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+      "size": 31336
+    },
+    "processor_config.json": {
+      "git_blob_sha1": "dc4d03544015ebe91c93fe9c47d093045e9e6fa5",
+      "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+      "size": 132
+    },
+    "qwen4_detector.py": {
+      "git_blob_sha1": "d8513248d12ac2913c5acd0a9f47e6dd1de9b3fe",
+      "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+      "size": 7781
+    },
+    "tiktoken.model": {
+      "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "size": 4827458
+    },
+    "tokenization_qwen4.py": {
+      "git_blob_sha1": "b2dbd06411f0e0de33f78b4f2e3bd649dc60f638",
+      "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+      "size": 14766
+    },
+    "tokenizer_config.json": {
+      "git_blob_sha1": "2b41c8b4e2d42db09607c728785cb5e2bb47b60a",
+      "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+      "size": 7334
+    },
+    "video_preprocessor_config.json": {
+      "git_blob_sha1": "99c30fc9460d75518770fbbb0f3804d77f671896",
+      "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+      "size": 471
+    }
+  },
+  "indexed_tensors": 124586,
+  "model": "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4",
+  "revision": "143463c67b3bdce6f350287525394b31481279a2"
+}

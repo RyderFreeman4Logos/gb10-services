@@ -1,0 +1,136 @@
+"""Check what will actually ship, including identity and rollback dependencies."""
+
+import importlib.util
+import shlex
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts import gb10_thermal as thermal
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE = ROOT / "profile/aeon4-35b-a3b-liberated-nvfp4"
+
+
+def module(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DeploymentTests(unittest.TestCase):
+    def test_private_bundle_and_engine_contract(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "release"
+            subprocess.run([PROFILE / "stage.sh", stage], check=True)
+            self.assertEqual(stage.stat().st_mode & 0o777, 0o700)
+            staged = {p.name for p in stage.iterdir()}
+            self.assertTrue(
+                {
+                    "verify_scope.py",
+                    "verify_artifacts.py",
+                    "artifacts.lock.json",
+                    "admission_probe.py",
+                    "accept.py",
+                    "tune.py",
+                    "long_context.py",
+                    "trial.py",
+                    "check-quality.py",
+                    "inkling_bridge.py",
+                    "qualify.py",
+                    "gb10_thermal.py",
+                    "patch_responses.py",
+                }
+                <= staged
+            )
+            self.assertFalse(any(p.endswith(".toml") for p in staged))
+            self.assertNotEqual(
+                subprocess.run([PROFILE / "stage.sh", stage], check=False).returncode, 0
+            )
+            scope = module(stage / "verify_scope.py")
+            patch = module(stage / "patch_responses.py")
+            text = (stage / "95-aeon4.conf.in").read_text()
+            start = text.split("ExecStart=/usr/bin/docker ", 1)[1].split(
+                "\nExecStartPost=", 1
+            )[0]
+            args = shlex.split(start.replace(chr(92) + "\n", " "))
+            self.assertEqual(patch.IMAGE, scope.AEON_IMAGE)
+            self.assertEqual(
+                args[args.index(scope.AEON_IMAGE) + 1 :][:4], thermal.AEON4_ARGS
+            )
+            self.assertEqual(thermal.AEON4_ARGS, scope.AEON_ARGS)
+            self.assertIn("ai.nokeep.gb10.profile=aeon4-nvfp4", args)
+            self.assertTrue(any("dst=" + patch.MODULE + ",readonly" in x for x in args))
+            for flag, value in (
+                ("--max-model-len", "1048576"),
+                ("--max-num-seqs", "8"),
+                ("--moe-backend", "flashinfer_cutlass"),
+                ("--tool-call-parser", "qwen4"),
+                ("--reasoning-parser", "qwen4"),
+                ("--attention-config.indexer_kv_dtype", "bf16"),
+                ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}'),
+                ("--override-generation-config", '{"repetition_penalty":1.0}'),
+                ("--memory", "71g"),
+                ("--memory-swap", "71g"),
+                ("--memory-swappiness", "0"),
+                ("--kv-cache-memory-bytes", "@KV_BYTES@"),
+            ):
+                self.assertEqual(args.count(flag), 1)
+                self.assertEqual(args[args.index(flag) + 1], value)
+            self.assertIn("--enable-prefix-caching", args)
+            self.assertIn("AEON_PLE_FILE_DIR=/ple", args)
+            self.assertNotIn("--engram-config", args)
+            self.assertFalse(any("POPULATE=1" in x for x in args))
+
+    def test_plateau_rejects_busy_or_outside_envelope(self):
+        import sys
+        from unittest.mock import patch
+
+        with patch.dict(
+            sys.modules,
+            {"qualify": object(), "inkling_bridge": object(), "long_context": object()},
+        ):
+            trial = module(PROFILE / "trial.py")
+        for kib, ok in (
+            (5 * 1024**2 - 1, False),
+            (6 * 1024**2, True),
+            (7 * 1024**2 + 1, False),
+        ):
+            with patch.object(trial, "q") as q, patch.object(trial, "time") as clock:
+                clock.monotonic.return_value = 0
+                q.GIB_KIB = 1024**2
+                q.sample.side_effect = [(n, kib) for n in range(61)]
+                self.assertEqual(trial.plateau()["accepted"], ok)
+                q.drained.return_value = False
+                with self.assertRaises(RuntimeError):
+                    trial.plateau()
+
+    def test_responses_probe_needs_measurable_budget_and_final_answer(self):
+        quality = module(
+            PROFILE.parent / "qwen4-35b-a3b-unbound-nvfp4/check-quality.py"
+        )
+        name = "responses-tiny"
+        self.assertIn(name, quality.CASES)
+        endpoint, request = quality.build_case(name, "forced", "raw")
+        self.assertEqual(endpoint, "/responses")
+        self.assertEqual(request["model"], "raw")
+        self.assertEqual(request["thinking_token_budget"], 8)
+        self.assertTrue(request["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(request["reasoning"]["effort"], "xhigh")
+        self.assertGreater(request["max_output_tokens"], 8)
+        for thinking, answer, ok in (
+            (8, "83", True),
+            (9, "83", False),
+            (0, "83", False),
+            (8, "", False),
+        ):
+            row = {
+                "test": name,
+                "reasoning_tokens": thinking,
+                "output_tokens": 12,
+                "finished": True,
+            }
+            quality.score(row, answer)
+            self.assertEqual(row["ok"], ok)

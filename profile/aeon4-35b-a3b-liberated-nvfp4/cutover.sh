@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# Run from the verified staging directory on the target as the existing service owner.
+set -Eeuo pipefail
+umask 077
+state="$HOME/.local/state/gb10-aeon4-20261214"
+profile="$(cd "$(dirname "$0")" && pwd)"
+cd "$profile"
+unit=vllm-aeon-ultimate-uncensored-nvfp4.service
+proxy=inkling-text-compat.service
+engine=http://127.0.0.1:30001
+guard=http://100.105.4.92:18009
+bridge=http://100.105.4.92:18010
+runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+export DOCKER_HOST="unix://$runtime/docker.sock"
+base="$HOME/.config/systemd/user"
+prev="$base/$unit.d/90-qwen4.conf"
+oldbridge="$base/$proxy.d/90-qwen4.conf"
+target="$base/$unit.d/95-aeon4.conf"
+proxyfile="$base/$proxy.d/95-aeon4.conf"
+trial="$runtime/systemd/user/$unit.d/96-aeon4-trial.conf"
+gate="$runtime/systemd/user/$proxy.d/97-aeon4-maintenance.conf"
+lib="$HOME/.local/lib/aeon4-liberated"
+get() { curl -fsS --noproxy '*' --max-time 6 "$1"; }
+models() { get "$1/v1/models" | jq -er '.data[].id' | LC_ALL=C sort; }
+sys() { systemctl --user "$@"; }
+inv() { sys show "$1" -p InvocationID --value; }
+life() { "$HOME/.local/bin/gb10_lifecycle.sh" "$@" --unit "$unit" --actor qwen4-rollout --reason aeon4-qualification; }
+put() {
+    local stage
+    stage=$(mktemp "$2.XXXXXXXX") || return 1
+    install -m600 "$1" "$stage" && mv -T "$stage" "$2"
+}
+neighbors() {
+    local u
+    for u in llm-guard-proxy.service vllm-embedding.service vllm-querit-4b-reranker.service; do
+        sys is-active --quiet "$u" || return 1
+        printf '%s %s\n' "$u" "$(inv "$u")"
+    done
+    get http://100.105.4.92:18012/health >/dev/null && get http://100.105.4.92:18013/health >/dev/null
+}
+# A missing HTTP response alone is never proof that a request has stopped.
+failed_engine_gone() {
+    local id mode listener containers scope
+    [[ ${restoring:-0} == 1 && ${public:-0} == 1 ]] || return 1
+    mode=$(sys show "$unit" -p ActiveState --value) || return 1
+    [[ "$mode" == inactive || "$mode" == failed ]] || return 1
+    id=$(cat "$attempt/cid") || return 1
+    [[ $id =~ ^[a-f0-9]{64}$ ]] || return 1
+    scope=$(sys show "docker-$id.scope" -p ActiveState --value) || return 1
+    [[ $scope == inactive || $scope == failed ]] || return 1
+    listener=$(ss -Hltn 'sport = :30001') || return 1
+    containers=$(docker ps --no-trunc --filter "name=^/vllm-aeon-ultimate-uncensored-nvfp4$" -q) || return 1
+    [[ -z $listener && -z $containers && ! -e "$cidfile" && ! -L "$cidfile" ]]
+}
+quiet() {
+    local sockets
+    get "$guard/metrics" | awk '
+        /^llm_guard_proxy_generation_(active|queued) / {n++}
+        /^llm_guard_proxy_(generation_(profile_)?(active|queued)|restart_queue_depth|stuck_watchdog_restart_queue_depth)[{ ]/ && $NF != 0 {busy=1}
+        END {exit !(n==2 && !busy)}' || return 1
+    python3 -B -c 'import qualify; raise SystemExit(not qualify.drained())' || failed_engine_gone || return 1
+    sockets="$(ss -Htn state established '( sport = :18010 or sport = :30000 or sport = :30001 )')" || return 1
+    [[ -z "$sockets" ]]
+}
+drain() {
+    local deadline=$((SECONDS + 3600))
+    while ((SECONDS < deadline)); do
+        if quiet && sleep 5 && quiet; then return 0; fi
+        sleep 10
+    done
+    return 1
+}
+released() {
+    local required=$1
+    for _ in {1..60}; do
+        if awk -v gib="$required" '/^MemAvailable:/ {ok=($2 >= gib * 1024 * 1024)} END {exit !ok}' /proc/meminfo; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+ready() {
+    local started=$SECONDS until_time=$((SECONDS + 3900)) phase
+    while ((SECONDS < until_time)); do
+        phase="$(sys show "$unit" -p ActiveState --value)" || return 1
+        case "$phase" in
+            active) get "$1/health" >/dev/null && return 0 ;;
+            failed|deactivating) return 1 ;;
+            inactive) if ((SECONDS - started > 5)); then return 1; fi ;;
+        esac
+        if [[ $1 == "$engine" && $restoring == 0 ]]; then
+            python3 -B -c 'from pathlib import Path; import qualify,sys; qualify.sample(Path(sys.argv[1]),"startup")' "$attempt" || return 1
+        fi
+        sleep 3
+    done
+    return 1
+}
+render() {
+    sed -e "s/@KV_BYTES@/$1/g" -e "s/@RESTART@/$2/g" 95-aeon4.conf.in
+}
+image=ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:f743480083e38451fa7e8c4601436142e65bc402bd5e5cd8f6481f8163b415b1
+model="$HOME/models/hf/AEON4-35B-A3B-LIBERATED-NVFP4-143463c67b3b"
+therm="$HOME/.local/bin/gb10_thermal.py"
+cidfile="$HOME/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid"
+prior="$HOME/models/hf/Qwen4-35B-A3B-Unbound-NVFP4-2925ce097da1"
+old_id=sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
+rollback_assets() {
+    local f
+    docker image inspect "vllm/vllm-openai@$old_id" --format '{{.Id}} {{.Os}} {{.Architecture}}' |
+        grep -Fx "$old_id linux arm64" >/dev/null
+    [[ -d $prior && ! -L $prior ]]
+    printf '%s  %s\n' 9d06fb1d095fc946a443458e1bcd57634e3a6b46efb508f38fd4a3b3c875b69c "$prior/SHA256SUMS.txt" | sha256sum -c --quiet
+    for f in "$prior"/model-{00001..00011}-of-00011.safetensors "$prior"/{config.json,tokenization_qwen4.py,tiktoken.model,encoding_qwen4.py,configuration.json,model.safetensors.index.json,tokenizer_config.json} \
+      "$HOME/.local/lib/inkling-tensorfold/gb10_service_ready.sh" "$HOME/.local/bin/"{gb10_verify_vllm_no_swap.sh,gb10_lifecycle.sh,llm_guard_proxy_publish_cgroup_registration.sh}; do
+        [[ -r $f && -s $f && -f $f && ! -L $f ]]
+    done
+}
+verify_source() {
+    local investigation="$HOME/.local/state/gb10-lifecycle/investigation.lock"
+    [[ ! -e $investigation && ! -L $investigation ]]
+    rollback_assets
+    [[ ! -L "$therm" ]]
+    if ! cmp -s gb10_thermal.py "$therm"; then
+        printf '%s  %s\n' 7c8181de9f748948ef2cf3a676730558480f1b2ee18fd303e97217b26f6f6fb0 "$therm" | sha256sum -c --quiet
+    fi
+    sha256sum --check --strict --quiet release.sha256
+    printf '%s  %s\n' 11aa26b753e79d0adddc2cef3cb1a1ab0f8bd5ddaec1d4e7faa18b1c8d0cb248 "$prev" \
+        b97bf910a2efa55a81f8cd1f232351e7053cd93dd345c61077d11f1f7a42dc38 "$oldbridge" \
+        bcea66a71edf721475ee1dfcd4a61554748fb835518082ce2b1e9c800acbbbda "$HOME/.local/lib/qwen4-unbound/inkling_bridge.py" \
+        10e6f818296d26a31a49ebb08d28e0434f92010c2b52d936755d63397e7a23b5 "$HOME/.local/lib/qwen4-unbound/verify_scope.py" | sha256sum --check --quiet
+    local f
+    for f in "$gate" "$trial" "$target" "$proxyfile"; do [[ ! -e "$f" && ! -L "$f" ]]; done
+    sys is-active --quiet "$unit"
+    sys is-active --quiet "$proxy"
+    sys is-active --quiet gb10-thermal.service
+    python3 -I "$HOME/.local/lib/qwen4-unbound/verify_scope.py" --check
+    python3 -I gb10_thermal.py --check
+    python3 -I "$HOME/.local/bin/gb10_thermal.py" --check
+    [[ -z "$(ss -Hlt 'sport = :38010')" ]]
+    [[ $(uname -m) == aarch64 ]]
+    [[ $(df -B1 --output=avail "$HOME" | tail -1) -ge $((50 * 1024**3)) ]]
+    models "$engine" | grep -Fx nokeepai/Qwen4-35B-A3B-Unbound >/dev/null
+    models "$guard" | grep -Fx qwen-27b-latest-raw >/dev/null
+}
+exec 9>"$runtime/inkling-throughput-profile.lock"
+flock -n 9
+verify_source
+neighbors
+docker image inspect --platform linux/arm64 "$image" --format '{{.Id}} {{.Os}} {{.Architecture}}' |
+    grep -Fx 'sha256:8b8903bce6ce324a2031c9d8d6b7feb66f5acea10c6e0ce8e5b46fdec44a2344 linux arm64' >/dev/null
+[[ $# == 1 && ( "$1" == --preflight || "$1" == --deploy ) ]]
+# The image is never run for this step. Use the two pinned hashes to make
+# sure the one-module backport cannot be applied to a different release.
+check=$(mktemp -d "$state/protocol.XXXXXXXX")
+(
+    cid=$(docker create --pull=never --network none --read-only --entrypoint vllm "$image" --version)
+    [[ $cid =~ ^[a-f0-9]{64}$ ]]
+    trap 'docker rm -v "$cid" >/dev/null' EXIT
+    docker cp "$cid:/opt/venv/lib/python3.12/site-packages/vllm/entrypoints/openai/responses/protocol.py" "$check/original.py"
+    python3 -I patch_responses.py "$check/original.py" "$check/responses.py"
+)
+if [[ $1 == --preflight ]]; then exit 0; fi
+run=$(mktemp -d "$state/cutover.XXXXXXXX")
+echo "$run" | tee "$state/latest-cutover"
+(cd "$prior" && sha256sum --strict --quiet -c SHA256SUMS.txt)
+date -Is >"$run/prior.sha256.ok"
+python3 -I verify_artifacts.py "$model" > "$run/verified.json"
+jq -e '.ok == true and .files == 34 and .shards == 15' "$run/verified.json" >/dev/null
+neighbors >"$run/neighbors.before"
+models "$guard" >"$run/guard.before"
+models "$bridge" >"$run/bridge.before"
+before=$(inv "$unit")
+[[ "$before" =~ ^[a-f0-9]{32}$ ]]
+mkdir -p "$runtime/systemd/user/$unit.d" "$runtime/systemd/user/$proxy.d" "$lib"
+get "$bridge/v1/models" | jq -e '{object:"list",data:.data} | select(.data|length>0)' >"$run/maintenance.json"
+sed "/^ExecStart=./s|$| --maintenance-file $run/maintenance.json|" "$oldbridge" >"$run/gate.conf"
+open_bridge() {
+    rm -f -- "$gate" && sys daemon-reload && sys restart "$proxy" || return 1
+    for _ in {1..30}; do
+        if get "$bridge/health" >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+restarted=0
+maintenance() {
+    put "$run/gate.conf" "$gate" && sys daemon-reload || return 1
+    # Re-check after source verification and daemon-reload, immediately before
+    # the legacy process without a live maintenance marker is exchanged.
+    drain || return 1
+    restarted=1
+    sys restart "$proxy" || return 1
+    local code
+    for _ in {1..30}; do
+        code=$(curl -sS --noproxy '*' --max-time 4 -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/json' --data '{}' "$bridge/v1/chat/completions") || code=000
+        if [[ "$code" == 429 ]]; then
+            models "$bridge" >"$run/gate.models" && cmp "$run/bridge.before" "$run/gate.models"
+            return $?
+        fi
+        sleep 1
+    done
+    return 1
+}
+put inkling_bridge.py "$lib/inkling_bridge.py"
+put verify_scope.py "$lib/verify_scope.py"
+put "$check/responses.py" "$lib/responses.py"
+cmp "$check/responses.py" "$lib/responses.py"
+cp -p "$therm" "$run/thermal.before"
+thermal_changed=0
+set_thermal() {
+    local staged
+    staged=$(mktemp "$therm.XXXXXXXX") && install -m700 "$1" "$staged" &&
+        mv -T "$staged" "$therm" && sys restart gb10-thermal.service &&
+        sys is-active --quiet gb10-thermal.service
+}
+restore_thermal() {
+    if ((thermal_changed)); then set_thermal "$run/thermal.before"; fi
+}
+restoring=0
+public=0
+replacing=0
+candidate=""
+ours_or_down() {
+    local mode current
+    mode=$(sys show "$unit" -p ActiveState --value) || return 1
+    current=$(inv "$unit") || return 1
+    [[ "$mode" == failed || "$mode" == inactive || ( -n "$candidate" && "$current" == "$candidate" ) ]]
+}
+guard_restored() {
+    local deadline=$((SECONDS + 75))
+    while ((SECONDS < deadline)); do
+        if models "$guard" >"$run/guard.restored" && cmp -s "$run/guard.before" "$run/guard.restored"; then return 0; fi
+        sleep 3
+    done
+    return 1
+}
+rollback() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    restoring=1
+    date -Is >"$run/rollback.start"
+    if (( ! replacing )); then
+        if ! rm -f -- "$gate" || ! sys daemon-reload; then
+            date -Is >"$run/rollback.failed"
+        elif (( ! restarted )); then
+            date -Is >"$run/unchanged"
+        elif python3 -I "$HOME/.local/lib/qwen4-unbound/verify_scope.py" --check &&
+             get "$engine/health" >/dev/null && open_bridge; then
+            date -Is >"$run/unchanged"
+        else
+            date -Is >"$run/rollback.deferred"
+        fi
+        exit "$rc"
+    fi
+    if [[ "$public" == 1 ]] && ! { drain && maintenance && drain; }; then
+        date -Is >"$run/rollback.deferred"
+        exit "$rc"
+    fi
+    if ! ours_or_down; then
+        date -Is >"$run/rollback.deferred"
+        exit "$rc"
+    fi
+    if life stop && rm -f -- "$trial" "$target" "$proxyfile" &&
+       restore_thermal && sys daemon-reload && released 67 && life start --reset-failed && ready "$engine" &&
+       python3 -I "$HOME/.local/lib/qwen4-unbound/verify_scope.py" --check &&
+       open_bridge && models "$bridge" >"$run/bridge.restored" && cmp "$run/bridge.before" "$run/bridge.restored" &&
+       guard_restored &&
+       neighbors >"$run/neighbors.restored" && cmp "$run/neighbors.before" "$run/neighbors.restored"; then
+        date -Is >"$run/rollback.ok"
+    else
+        date -Is >"$run/rollback.failed"
+    fi
+    exit "$rc"
+}
+drain
+verify_source
+[[ $(inv "$unit") == "$before" ]]
+trap rollback EXIT
+trap 'exit 1' INT TERM HUP
+maintenance
+drain
+[[ $(inv "$unit") == "$before" ]]
+neighbors >"$run/neighbors.drained"
+cmp "$run/neighbors.before" "$run/neighbors.drained"
+[[ $(inv "$unit") == "$before" ]]
+life stop
+replacing=1
+# The heat controller changes only while the text container is absent.
+thermal_changed=1
+set_thermal "$profile/gb10_thermal.py"
+kv=$((34 * 1024**3))
+for pass in 1 2 3; do
+    attempt="$run/probe-$pass"
+    mkdir "$attempt"
+    echo "$(date -Is) pass=$pass kv_bytes=$kv" | tee -a "$run/progress"
+    render "$kv" no >"$attempt/candidate.conf"
+    put "$attempt/candidate.conf" "$trial"
+    sys daemon-reload
+    sys show "$unit" -p DropInPaths --value | grep -F "$trial" >/dev/null
+    released 67
+    sys is-active --quiet gb10-thermal.service
+    life start --reset-failed
+    for _ in {1..50}; do
+        candidate=$(inv "$unit")
+        if [[ $candidate =~ ^[0-9a-f]{32}$ ]]; then break; fi
+        sleep 0.1
+    done
+    [[ $candidate =~ ^[0-9a-f]{32}$ && $candidate != "$before" ]]
+    ready "$engine"
+    [[ $(inv "$unit") == "$candidate" ]]
+    cp "$cidfile" "$attempt/cid"
+    grep -Eq '^[0-9a-f]{64}$' "$attempt/cid"
+    inv "$unit" >"$attempt/invocation"
+    grep -Eq '^[0-9a-f]{32}$' "$attempt/invocation"
+    python3 -I "$HOME/.local/bin/gb10_thermal.py" --check
+    python3 -I "$lib/verify_scope.py" --aeon4 --check >"$attempt/scope"
+    neighbors >"$attempt/neighbors"
+    cmp "$run/neighbors.before" "$attempt/neighbors"
+    (
+        cd "$attempt"
+        python3 -I "$profile/accept.py" pool >pool.json
+        python3 -I "$profile/accept.py" sample >sample.json
+        python3 -B "$profile/trial.py"
+        python3 -I "$profile/accept.py" post >post.json
+    )
+    [[ $(inv "$unit") == "$(cat "$attempt/invocation")" ]]
+    neighbors >"$attempt/neighbors.after"
+    cmp "$run/neighbors.before" "$attempt/neighbors.after"
+    cat "$attempt/plateau.json"
+    if jq -e '.accepted==true' "$attempt/plateau.json" >/dev/null; then break; fi
+    [[ $pass -lt 3 ]]
+    kv=$(python3 -I tune.py "$attempt/plateau.json" "$kv")
+    drain
+    [[ $(inv "$unit") == "$candidate" ]]
+    life stop
+    candidate=""
+done
+jq -e '.accepted and .long' "$attempt/plateau.json" >/dev/null
+pool=$(jq -er '.pool_tokens' "$attempt/pool.json")
+block=$(jq -er '.block_size' "$attempt/pool.json")
+[[ $pool =~ ^[0-9]+$ && $block =~ ^[0-9]+$ ]]
+sed -e "s/@POOL@/$pool/g" -e "s/@BLOCK@/$block/g" 95-aeon4-bridge.conf.in >"$run/bridge.conf"
+render "$kv" on-failure >"$run/accepted.conf"
+put "$run/accepted.conf" "$target"
+rm "$trial"
+put "$run/bridge.conf" "$proxyfile"
+sys daemon-reload
+cmp "$target" "$run/accepted.conf"
+[[ $(inv "$unit") == "$(cat "$attempt/invocation")" ]]
+sys show "$unit" -p DropInPaths --value | grep -F "$target" >/dev/null
+public=1
+open_bridge
+python3 -I accept.py public >"$run/public.json"
+python3 -I check-quality.py "$guard" 1048576 --timeout 300 >"$run/guard.jsonl"
+python3 -I "$lib/verify_scope.py" --aeon4 --check >"$run/scope.after"
+python3 -I "$HOME/.local/bin/gb10_thermal.py" --check
+neighbors >"$run/neighbors.after"
+cmp "$run/neighbors.before" "$run/neighbors.after"
+[[ $(inv "$unit") == "$(cat "$attempt/invocation")" ]]
+date -Is | tee "$run/deploy.ok"
+trap - EXIT INT TERM HUP

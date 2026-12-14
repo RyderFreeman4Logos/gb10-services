@@ -1,0 +1,6 @@
+[Unit]
+Description=GB10 text aliases for AEON4-35B-A3B-LIBERATED NVFP4
+Documentation=https://github.com/AEON-7/AEON4-35B-A3B-LIBERATED
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 -I %h/.local/lib/aeon4-liberated/inkling_bridge.py --host 100.105.4.92 --port 18010 --backend-host 127.0.0.1 --backend-port 30001 --backend-kind aeon4 --pool-tokens @POOL@ --block-size @BLOCK@ --context-length 1048576

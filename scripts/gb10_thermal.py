@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Reversibly pace the rootless TensorFold or Qwen4 text server during SoC heat."""
+"""Reversibly pace the rootless TensorFold, Qwen4 or AEON4 text server during SoC heat."""
 
 import fcntl
 import json
@@ -27,6 +27,12 @@ QWEN4_ARGS = [
     "/models/qwen4",
     "--served-model-name",
     "nokeepai/Qwen4-35B-A3B-Unbound",
+]
+AEON4_ARGS = [
+    "serve",
+    "/models/aeon4",
+    "--served-model-name",
+    "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4",
 ]
 UID = os.getuid()
 RUNTIME = Path(f"/run/user/{UID}")
@@ -70,6 +76,8 @@ def target():
     if group != expected:
         raise ValueError("text container scope changed")
     if profile == "qwen4-nvfp4" and entrypoint == "vllm" and args == QWEN4_ARGS:
+        return cid
+    if profile == "aeon4-nvfp4" and entrypoint == "vllm" and args == AEON4_ARGS:
         return cid
     if not profile and proc.joinpath("comm").read_text().strip() == "tensorfold-nati":
         return cid

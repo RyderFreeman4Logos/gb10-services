@@ -23,6 +23,7 @@ CASES = (
     "tiny",
     "responses",
     "responses-raw",
+    "responses-tiny",
     "completion",
     "completion-raw",
     "tool",
@@ -60,13 +61,19 @@ def deadline(*_):
 def build_case(name, forced, raw):
     if name == "models":
         return "/models", None
-    native = name in {"raw", "tiny", "responses-raw", "completion-raw"}
+    native = name in {
+        "raw",
+        "tiny",
+        "responses-raw",
+        "responses-tiny",
+        "completion-raw",
+    }
     stream = name in {"sse", "responses-sse", "completion-sse"}
     body = {"model": raw if native else forced, "stream": stream}
     if native:
         body.update(temperature=0, seed=41)
         if name != "completion-raw":
-            thinking = name == "tiny"
+            thinking = name in {"tiny", "responses-tiny"}
             body.update(
                 enable_thinking=thinking,
                 thinking_token_budget=TINY if thinking else 0,
@@ -100,7 +107,7 @@ def build_case(name, forced, raw):
         body.update(
             instructions="Use only the supplied facts. Return one integer.",
             input=EASY if native else QUESTION,
-            reasoning={"effort": "none"},
+            reasoning={"effort": "xhigh" if name == "responses-tiny" else "none"},
             max_output_tokens=64 if native else 1,
             store=False,
         )
@@ -339,7 +346,7 @@ def score(result, visible):
     generated = result.get("output_tokens", 0)
     if name in {"raw", "responses-raw"}:
         result["mode_ok"] = chars == 0 and reason in (None, 0) and 0 < generated <= 64
-    elif name == "tiny":
+    elif name in {"tiny", "responses-tiny"}:
         result["mode_ok"] = (
             reason is not None and 0 < reason <= TINY and 0 < generated <= 64
         )

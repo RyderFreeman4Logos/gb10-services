@@ -93,6 +93,25 @@ class QwenScopeTests(unittest.TestCase):
         gib = scope.LIMIT // 2**30
         self.assertIn(f"--memory {gib}g --memory-swap {gib}g", drop)
 
+    def test_aeon4_scope_is_distinct_from_old_qwen4(self):
+        root = PROFILE.parent / "aeon4-35b-a3b-liberated-nvfp4"
+        drop = (root / "95-aeon4.conf.in").read_text()
+        self.assertIn("--entrypoint vllm " + scope.AEON_IMAGE, drop)
+        self.assertIn(" ".join(scope.AEON_ARGS), drop)
+        self.assertIn("profile=aeon4-nvfp4", drop)
+        self.assertEqual(drop.count("verify_scope.py --aeon4 "), 2)
+        with patch.multiple(scope, LABEL="aeon4-nvfp4", ARGS=scope.AEON_ARGS, IMAGE=scope.AEON_IMAGE):
+            with self.assertRaises(ValueError):
+                scope.verify(True)
+            self.assertFalse(self.writes)
+            self.docker[7:9] = [scope.LABEL, scope.ARGS]
+            with self.assertRaises(ValueError):
+                scope.verify(True)
+            self.docker[5] = scope.IMAGE
+            scope.verify(True)
+        with self.assertRaises(ValueError):
+            scope.verify(False)
+
     def test_bind_only_exact_scope_and_check_read_only(self):
         scope.verify(True)
         scope.verify(False)

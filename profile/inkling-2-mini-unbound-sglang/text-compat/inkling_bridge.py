@@ -17,6 +17,8 @@ from urllib.parse import unquote, urlsplit
 CANONICAL = "nokeepai/Inkling-2-Mini-Unbound"
 QWEN4 = "nokeepai/Qwen4-35B-A3B-Unbound"
 QWEN4_ATTRIBUTION = "Qwen4-35B-A3B-Unbound by nokeep (https://nokeep.ai)"
+AEON4 = "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4"
+AEON4_ATTRIBUTION = "AEON4-35B-A3B-LIBERATED by AEON-7"
 QWEN4_CONTEXT = 262_144
 RUNBOOK_ALIAS = "inkling-2-mini-uncensored"
 LEGACY = "abliterated-qwen-latest-27b"
@@ -85,6 +87,7 @@ QUALITY_NAMES = {QUALITY_MODEL} | {
 }
 for alias in sorted(QUALITY_NAMES | {EXPERIMENT_MODEL}):
     QWEN4_MODELS.setdefault(alias, None)
+AEON4_MODELS = {AEON4: None, **QWEN4_MODELS}
 QUALITY_SAMPLING = {
     "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
     "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0,
@@ -105,14 +108,15 @@ RAW_SAMPLING = set(QUALITY_SAMPLING) | {"seed", "stop", "stop_token_ids", "logit
 class Reservations:
     """Admission uses the worst case even when vLLM can reuse cached blocks."""
 
-    def __init__(self, capacity):
+    def __init__(self, capacity, block=BLOCK):
+        self.block = block
         self.lock = threading.Lock()
         self.available = capacity
         self.slots = 8
 
     def acquire(self, tokens):
         positive_limit(tokens, "reservation")
-        weight = ((tokens + BLOCK - 1) // BLOCK + 2) * BLOCK
+        weight = ((tokens + self.block - 1) // self.block + 2) * self.block
         with self.lock:
             if not self.slots or weight > self.available:
                 raise RequestError(429, "The shared text KV pool is busy.")
@@ -739,7 +743,7 @@ def maintenance_catalog(path, read_catalog):
                     or type(card.get("max_model_len")) is not int or card["max_model_len"] <= 0):
                 return {}
             ids.add(card["id"])
-        if len(ids) != len(cards) or ids not in (MODELS.keys(), QWEN4_MODELS.keys()):
+        if len(ids) != len(cards) or ids not in (MODELS.keys(), QWEN4_MODELS.keys(), AEON4_MODELS.keys()):
             return {}
         # Reject invalid Unicode and nonfinite numbers before sending any headers.
         json.dumps(cards, ensure_ascii=False, allow_nan=False).encode()
@@ -818,6 +822,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         }})
 
     def count_tokens(self, request):
+        request = dict(request, model=self.server.engine_model)
         counter = HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=60)
         try:
             counter.request("POST", "/tokenize", json.dumps(request, ensure_ascii=False).encode(),
@@ -924,6 +929,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 except (ValueError, RecursionError) as exc:
                     raise RequestError(400, "Invalid JSON request.") from exc
                 model = parsed.get("model") if isinstance(parsed, dict) else None
+                if self.server.engine_model == AEON4 and model == AEON4:
+                    model = parsed["model"] = QUALITY_MODEL
                 profile = qwen4 and isinstance(model, str) and (model in QUALITY_NAMES or model == EXPERIMENT_MODEL)
                 if profile:
                     payload, actual_path, tokens = quality_request(
@@ -958,6 +965,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         else:
                             tokens = self.server.context_length
                         reserved = self.server.reservations.acquire(min(self.server.context_length, tokens))
+                if qwen4 and "model" in payload:
+                    payload["model"] = self.server.engine_model
                 if tensorfold:
                     payload = normalize_tensorfold(payload, path)
                 body = json.dumps(payload, ensure_ascii=False).encode()
@@ -996,7 +1005,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self.send_json(200, data)
                 return
             if model_info and upstream.status == 200:
-                model = QWEN4 if qwen4 else CANONICAL
+                model = self.server.engine_model
                 card = self.model_metadata(upstream, f"/v1/models/{model}", False)
                 self.send_json(200, {
                     "served_model_name": model,
@@ -1005,8 +1014,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "is_generation": True,
                     "context_length": card["context_length"],
                     "max_model_len": card["max_model_len"],
-                    "preferred_sampling_params": QWEN4_SAMPLING if qwen4 else DEFAULT_SAMPLING,
-                    **({"attribution": QWEN4_ATTRIBUTION} if qwen4 else {}),
+                    "preferred_sampling_params": (QUALITY_SAMPLING if model == AEON4 else
+                                                  QWEN4_SAMPLING if qwen4 else DEFAULT_SAMPLING),
+                    **({"attribution": card["attribution"]} if qwen4 else {}),
                 })
                 return
 
@@ -1070,8 +1080,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def model_metadata(self, upstream, path, model_list):
         data = json.load(upstream)
         qwen4 = self.server.backend_kind == "qwen4"
-        canonical = QWEN4 if qwen4 else CANONICAL
-        models = QWEN4_MODELS if qwen4 else MODELS
+        canonical = self.server.engine_model
+        models = AEON4_MODELS if canonical == AEON4 else QWEN4_MODELS if qwen4 else MODELS
         card = next((card for card in data.get("data", []) if card.get("id") == canonical), None)
         if card is None or type(card.get("max_model_len")) is not int:
             raise RequestError(502, "The model server did not report context metadata.")
@@ -1080,7 +1090,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             raise RequestError(404, "The requested model does not exist.")
         nominal = card["max_model_len"]
         if qwen4:
-            card["attribution"] = QWEN4_ATTRIBUTION
+            card["attribution"] = AEON4_ATTRIBUTION if canonical == AEON4 else QWEN4_ATTRIBUTION
             limits = (min(nominal, self.server.context_length), None)
         elif self.server.backend_kind == "tensorfold":
             limits = (nominal, None)
@@ -1113,10 +1123,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
-                context_length=QWEN4_CONTEXT, maintenance_file=None):
+                context_length=QWEN4_CONTEXT, maintenance_file=None, pool_tokens=None, block_size=BLOCK):
+    aeon = backend_kind == "aeon4"
+    if aeon:
+        if type(block_size) is not int or not 0 < block_size <= context_length:
+            raise ValueError("Invalid AEON4 KV block size")
+        minimum = ((context_length + block_size - 1) // block_size + 3) * block_size
+        if type(pool_tokens) is not int or not minimum <= pool_tokens <= POOL_BUDGET:
+            raise ValueError("AEON4 requires a measured KV admission budget for at least one window")
+        backend_kind = "qwen4"
+    elif pool_tokens is not None or block_size != BLOCK:
+        raise ValueError("KV budget override is reserved for the AEON4 profile")
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.ingress = threading.BoundedSemaphore(10)
-    server.reservations = Reservations(POOL_BUDGET)
+    server.engine_model = AEON4 if aeon else QWEN4 if backend_kind == "qwen4" else CANONICAL
+    server.reservations = Reservations(pool_tokens if aeon else POOL_BUDGET, block_size)
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds
@@ -1132,7 +1153,9 @@ def main():
     parser.add_argument("--port", type=int, default=18010)
     parser.add_argument("--backend-host", default="127.0.0.1")
     parser.add_argument("--backend-port", type=int, default=30000)
-    parser.add_argument("--backend-kind", choices=("sglang", "tensorfold", "qwen4"), default="sglang")
+    parser.add_argument("--backend-kind", choices=("sglang", "tensorfold", "qwen4", "aeon4"), default="sglang")
+    parser.add_argument("--block-size", type=int, default=BLOCK, help="AEON4 observed KV block size")
+    parser.add_argument("--pool-tokens", type=int, help="AEON4 shared KV admission token cap")
     parser.add_argument("--context-length", type=int, default=QWEN4_CONTEXT, help="Qwen4 model context limit")
     parser.add_argument("--maintenance-file", help="Absolute path to the temporary, private /v1/models snapshot")
     parser.add_argument("--timeout", type=float, default=1800, help="Upstream read timeout in seconds")
@@ -1144,7 +1167,7 @@ def main():
     if args.maintenance_file is not None and not os.path.isabs(args.maintenance_file):
         parser.error("--maintenance-file must be an absolute path")
     with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout,
-                     args.backend_kind, args.context_length, args.maintenance_file) as server:
+                     args.backend_kind, args.context_length, args.maintenance_file, args.pool_tokens, args.block_size) as server:
         server.serve_forever()
 
 
