@@ -511,6 +511,7 @@ class HostileEmbeddingUnitMutationTests(unittest.TestCase):
 
 class EmbeddingDeploymentContractTests(unittest.TestCase):
     README_FRESH_STACK_UNITS = {
+        "freeze-blackbox.service",
         "llm-guard-proxy.service",
         "vllm-querit-4b-reranker.service",
         "sysmon.service",
@@ -519,6 +520,8 @@ class EmbeddingDeploymentContractTests(unittest.TestCase):
         "vllm-qwen3-reranker-8b.service",
     }
     AGENTS_FRESH_STACK_UNITS = {
+        "freeze-blackbox.service",
+        "vllm-perf-monitor.service",
         "llm-guard-proxy.service",
         "vllm-querit-4b-reranker.service",
         "sysmon.service",
