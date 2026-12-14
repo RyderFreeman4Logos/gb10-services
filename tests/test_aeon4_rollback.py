@@ -14,14 +14,24 @@ script = r"""#!/bin/bash
 set -eu
 cmd=${0##*/}
 case $cmd in
-  gb10_lifecycle.sh) echo "$*" >> "$HOME/life"; if [[ $1 == stop ]]; then printf inactive >"$HOME/unit"; if [[ -e "$HOME/id" ]]; then mv "$HOME/id" "$HOME/prior"; fi; if [[ "$MODE" == stop-error && $(wc -l < "$HOME/life") == 1 ]];then exit 16;fi; else printf active >"$HOME/unit"; printf %032x "$(wc -l <"$HOME/life")" >"$HOME/id"; printf %064d 3 >"$HOME/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid"; fi;;
+  gb10_lifecycle.sh) echo "$*" >> "$HOME/life"; if [[ $1 == stop ]]; then printf inactive >"$HOME/unit"; if [[ -e "$HOME/id" ]]; then mv "$HOME/id" "$HOME/prior"; fi; if [[ "$MODE" == stop-error && $(wc -l < "$HOME/life") == 1 ]];then exit 16;fi; else printf active >"$HOME/unit"; printf %032x "$(wc -l <"$HOME/life")" >"$HOME/id"; printf %064d 3 >"$HOME/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid"
+    if [[ $(wc -l < "$HOME/life") == 2 ]]; then
+        if [[ "$MODE" == start-error || "$MODE" == foreign-start ]]; then exit 17;fi
+        if [[ "$MODE" == read-error ]];then touch "$HOME/reject-read";fi
+    fi
+    fi;;
   systemctl)
     if [[ $2 == restart && $3 == inkling* && -f "$HOME/reclaim" ]]; then printf %032x 99 >"$HOME/id"; fi
+    if [[ $2 == restart && $3 == inkling* && $MODE == gate-read-error ]]; then touch "$HOME/bridge-read"; fi
     if [[ $2 == show ]]; then
       case $* in
         *" -p Restart "*) if [[ -e "$HOME/run/systemd/user/vllm-aeon-ultimate-uncensored-nvfp4.service.d/96-aeon4-trial.conf" ]]; then echo no; else echo on-failure; fi;;
         *DropInPaths*) find "$HOME" -name '9[56]-*conf';;
-        *InvocationID*) if [[ $3 == vllm-aeon* ]]; then if [[ "$MODE" == tune && -s "$HOME/prior" && -s "$HOME/id" ]]; then cat "$HOME/prior";rm "$HOME/prior";else cat "$HOME/id" || :;fi; else echo 123; fi;;
+        *InvocationID*)
+          if [[ $3 == inkling* && -e "$HOME/bridge-read" ]]; then rm "$HOME/bridge-read";exit 19;fi
+          if [[ $3 == vllm-aeon* ]]; then
+          if [[ -f "$HOME/reject-read" ]];then rm "$HOME/reject-read";exit 18;fi
+           if [[ "$MODE" == tune && -s "$HOME/prior" && -s "$HOME/id" ]]; then cat "$HOME/prior";rm "$HOME/prior";else cat "$HOME/id" || :;fi; else echo 123; fi;;
         *ActiveState*) cat "$HOME/unit";;
       esac
     fi;;
@@ -44,6 +54,7 @@ case $cmd in
     esac;;
   python3)
     case $* in
+      *--aeon4*--await-container*) if [[ "$MODE" == foreign-start ]];then exit 19;fi;;
       *patch_responses*) echo patched > "${!#}";;
       *verify_artifacts*) if [[ "$MODE" == bad-snapshot ]]; then exit 8; fi; echo '{"ok":true,"files":34,"shards":15}';;
       *accept.py\ pool) echo '{"pool_tokens":1500000,"block_size":256}';;
@@ -109,6 +120,10 @@ def run(mode, exp, calls):
                 f".config/systemd/user/{f}.service.d/90-qwen4.conf",
                 "ExecStart=previous",
             )
+        write(
+            ".local/bin/gb10_verify_vllm_no_swap.sh",
+            "EXPECTED_CORE_SHA256=301835cd8b46acc4a51c50ed604af9142065758292e49ba4851460a3cc3b1d48",
+        )
         names = [f"model-{i:05}-of-00011.safetensors" for i in range(1, 12)] + [
             "config.json",
             "tokenization_qwen4.py",
@@ -190,6 +205,10 @@ class Lifecycle(unittest.TestCase):
             ("public-drift", "rollback.deferred", 1),
             ("rollback-drift", "rollback.deferred", 1),
             ("stop-error", "rollback.ok", 2),
+            ("start-error", "rollback.ok", 2),
+            ("foreign-start", "rollback.deferred", 1),
+            ("read-error", "deploy.ok", 1),
+            ("gate-read-error", "deploy.ok", 1),
         ]:
             with self.subTest(mode=m):
                 run(

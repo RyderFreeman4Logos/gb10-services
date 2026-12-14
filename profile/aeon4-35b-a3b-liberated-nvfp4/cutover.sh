@@ -111,6 +111,10 @@ rollback_assets() {
     docker image inspect "vllm/vllm-openai@$old_id" --format '{{.Id}} {{.Os}} {{.Architecture}}' |
         grep -Fx "$old_id linux arm64" >/dev/null
     [[ -d $prior && ! -L $prior ]]
+    local core=301835cd8b46acc4a51c50ed604af9142065758292e49ba4851460a3cc3b1d48
+    grep -Fx "EXPECTED_CORE_SHA256=$core" "$HOME/.local/bin/gb10_verify_vllm_no_swap.sh" >/dev/null
+    printf '%s  %s\n' "$core" "$HOME/.local/bin/gb10_verify_vllm_no_swap_core.py" | sha256sum --quiet -c
+    [[ -x "$HOME/.local/bin/gb10_lifecycle.sh" && -x "$HOME/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh" ]]
     printf '%s  %s\n' 9d06fb1d095fc946a443458e1bcd57634e3a6b46efb508f38fd4a3b3c875b69c "$prior/SHA256SUMS.txt" | sha256sum -c --quiet
     for f in "$prior"/model-{00001..00011}-of-00011.safetensors "$prior"/{config.json,tokenization_qwen4.py,tiktoken.model,encoding_qwen4.py,configuration.json,model.safetensors.index.json,tokenizer_config.json} \
       "$HOME/.local/lib/inkling-tensorfold/gb10_service_ready.sh" "$HOME/.local/bin/"{gb10_verify_vllm_no_swap.sh,gb10_lifecycle.sh,llm_guard_proxy_publish_cgroup_registration.sh}; do
@@ -197,7 +201,7 @@ maintenance() {
     if (( restoring )); then ours_or_down || return 1; fi
     restarted=1
     sys restart "$proxy" || return 1
-    gate_inv=$(inv "$proxy") || return 1
+    gate_inv=$(inv "$proxy") || gate_inv=""
     local code
     for _ in {1..30}; do
         code=$(curl -sS --noproxy '*' --max-time 4 -o /dev/null -w '%{http_code}' \
@@ -229,6 +233,38 @@ restoring=0
 public=0
 replacing=0
 candidate=""
+start_pending=0
+new_invocation() {
+    local current
+    for _ in {1..300}; do
+        if current=$(inv "$unit") && [[ $current =~ ^[0-9a-f]{32}$ && $current != "$before" && $current != "$previous" ]]; then
+            candidate=$current
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+claim_pending_start() {
+    # A submitted job may outlive a failed lifecycle receipt. Never stop an
+    # unknown instance on that evidence alone.
+    if [[ -z $candidate ]]; then new_invocation || return 1; fi
+    cmp -s "$trial" "$attempt/candidate.conf" &&
+        sys show "$unit" -p DropInPaths --value | grep -F "$trial" >/dev/null &&
+        python3 -I "$lib/verify_scope.py" --aeon4 --await-container &&
+        [[ $(inv "$unit") == "$candidate" ]]
+}
+owns_gate() {
+    local pid
+    if [[ -n $gate_inv && $(inv "$proxy") == "$gate_inv" ]]; then return 0; fi
+    # Check the actual command on reload. The manager's ExecStart may no
+    # longer describe the old process, which still reads the unique marker.
+    pid=$(sys show "$proxy" -p MainPID --value) || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+        grep -zFxq -- '--maintenance-file' "/proc/$pid/cmdline" &&
+        grep -zFxq -- "$run/maintenance.json" "/proc/$pid/cmdline" &&
+        [[ $(sys show "$proxy" -p MainPID --value) == "$pid" ]]
+}
 ours_or_down() {
     local mode current
     mode=$(sys show "$unit" -p ActiveState --value) || return 1
@@ -239,7 +275,7 @@ defer() {
     # Leave an external bridge alone. Undo our own temporary maintenance
     # overlay when a public generation changes during rollback.
     if (( public )) && [[ -f "$gate" ]] && cmp -s "$gate" "$run/gate.conf"; then
-        if [[ -n $gate_inv && $(inv "$proxy") == "$gate_inv" ]]; then
+        if owns_gate; then
             open_bridge || date -Is >"$run/reopen.failed"
         else
             rm -f -- "$gate" && sys daemon-reload
@@ -273,6 +309,9 @@ rollback() {
             date -Is >"$run/rollback.deferred"
         fi
         exit "$rc"
+    fi
+    if (( start_pending )) && ! claim_pending_start; then
+        candidate=""
     fi
     if ! ours_or_down; then
         defer
@@ -329,17 +368,10 @@ for pass in 1 2 3; do
     sys show "$unit" -p DropInPaths --value | grep -F "$trial" >/dev/null
     released 67
     sys is-active --quiet gb10-thermal.service
+    start_pending=1
     life start --reset-failed
-    # Asynchronous start can report the previous invocation temporarily.
-    for _ in {1..300}; do
-        current=$(inv "$unit")
-        if [[ $current =~ ^[0-9a-f]{32}$ && $current != "$before" && $current != "$previous" ]]; then
-            candidate=$current
-            break
-        fi
-        sleep 0.1
-    done
-    [[ -n $candidate ]]
+    new_invocation
+    start_pending=0
     ready "$engine"
     [[ $(inv "$unit") == "$candidate" ]]
     cp "$cidfile" "$attempt/cid"
