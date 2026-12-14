@@ -65,3 +65,15 @@ Inspect `latest-cutover` in the state directory, then the named run's
 the script restores the prior units and records `rollback.ok` or
 `rollback.failed`. A `recovery-deferred` marker means safe drainage could
 not be confirmed. Inspect the current units and traffic before intervening.
+
+Docker can create an empty CID file before writing the container ID. The
+Qwen4 unit waits for the complete ID, running process, configured image,
+model, and matching Docker scope before handing the ID to Guard. The wait is
+bounded and read-only. The subsequent swap binding checks the identity again.
+
+If a rollout reports `rollback.failed`, check the previous engine's CUDA
+budget before trying to restore it. A warm host may have enough reclaimable
+pages for Linux to report substantial available RAM while the previous
+eight-stream allocation fails. The maintenance catalog remains visible even
+when neither text engine is available. Verify an actual synthetic answer
+and both neighboring services before declaring a recovery.

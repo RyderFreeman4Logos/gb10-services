@@ -67,8 +67,27 @@ class QwenScopeTests(unittest.TestCase):
             return str(scope.LIMIT)
         return self.group if "ControlGroup" in args else self.swap
 
+    def test_docker_cid_publication_race(self):
+        scope.CID.write_text("")
+        with patch.object(
+            scope.time, "sleep", side_effect=lambda _: scope.CID.write_text("d" * 64)
+        ) as delay:
+            scope.await_container()
+        self.assertEqual(delay.call_count, 1)
+        self.assertEqual(self.writes, [])
+
+    def test_wait_never_admits_a_bad_identity(self):
+        self.docker[2] = False
+        with self.assertRaises(ValueError):
+            scope.await_container(0)
+        self.assertEqual(self.writes, [])
+
     def test_profile_matches_pinned_identity(self):
         drop = (PROFILE / "90-qwen4.conf.in").read_text()
+        self.assertLess(
+            drop.index("--await-container"),
+            drop.index("llm_guard_proxy_publish_cgroup"),
+        )
         self.assertIn("--entrypoint vllm " + scope.IMAGE, drop)
         self.assertIn(" ".join(scope.ARGS), drop)
         gib = scope.LIMIT // 2**30

@@ -27,6 +27,7 @@ ExecStart=/usr/bin/docker run --cidfile=%h/.local/state/gb10-vllm-cids/vllm-aeon
     --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen4 \
     --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}'
 ExecStartPost=
+ExecStartPost=/usr/bin/python3 -I %h/.local/lib/qwen4-unbound/verify_scope.py --await-container
 ExecStartPost=%h/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh
 ExecStartPost=/usr/bin/python3 -I %h/.local/lib/qwen4-unbound/verify_scope.py --bind
 ExecStartPost=/usr/bin/bash %h/.local/lib/inkling-tensorfold/gb10_service_ready.sh chat http://127.0.0.1:30001 nokeepai/Qwen4-35B-A3B-Unbound --deadline 3650 --chat-probe-tokens 32 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4

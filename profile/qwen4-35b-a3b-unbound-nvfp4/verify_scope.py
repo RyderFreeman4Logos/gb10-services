@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 UID = os.getuid()
@@ -85,6 +86,19 @@ def identity():
     return unit, folder, pid, started, meta.st_ino, folder.stat().st_ino
 
 
+def await_container(timeout=20):
+    """Docker creates its CID file before publishing the ID and live scope."""
+    limit = time.monotonic() + timeout
+    while True:
+        try:
+            identity()
+            return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if time.monotonic() >= limit:
+                raise
+            time.sleep(0.2)
+
+
 def verify(bind):
     generation = identity()
     unit, folder = generation[:2]
@@ -112,4 +126,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--bind", action="store_true")
     mode.add_argument("--check", action="store_true")
-    verify(parser.parse_args().bind)
+    mode.add_argument("--await-container", action="store_true")
+    args = parser.parse_args()
+    if args.await_container:
+        await_container()
+    else:
+        verify(args.bind)
