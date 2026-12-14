@@ -1,6 +1,8 @@
 import importlib.util
 import io
 import json
+import os
+import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
@@ -93,13 +95,16 @@ class BridgeTest(unittest.TestCase):
             with serve(server) as server:
                 yield server.server_port, upstream.calls
 
-    def request(self, port, path, method="GET", payload=None):
+    def request(self, port, path, method="GET", payload=None, *, expected=200):
         conn = HTTPConnection("127.0.0.1", port, timeout=3)
         try:
             body = None if payload is None else json.dumps(payload).encode()
             conn.request(method, path, body)
             response = conn.getresponse()
-            self.assertEqual(response.status, 200)
+            self.assertEqual(response.status, expected)
+            if expected == 429:
+                self.assertEqual(response.getheader("Retry-After"), "60")
+                self.assertEqual(response.getheader("Cache-Control"), "no-store")
             return response.getheader("Content-Type"), response.read()
         finally:
             conn.close()
@@ -319,3 +324,66 @@ class BridgeTest(unittest.TestCase):
             stream = io.BytesIO()
             bridge.relay_qwen4_events(io.BytesIO(SSE), stream)
             self.assertEqual(stream.getvalue(), SSE)
+
+    def test_maintenance_snapshot_gates_both_generations_without_hitting_upstream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "catalog.json"
+            snapshot = {"object": "list", "data": [
+                {"id": name, "max_model_len": 299008, "owned_by": "tensorfold"}
+                for name in bridge.MODELS
+            ]}
+            for backend in ("tensorfold", "qwen4"):
+                with self.subTest(backend=backend), self.backend(backend, 327680, path) as (port, calls):
+                    self.request(port, "/health")
+                    self.assertEqual(calls.pop(), ("/health", None))
+                    temp = path.with_suffix(".tmp")
+                    temp.write_text(json.dumps(snapshot))
+                    temp.chmod(0o600)
+                    temp.replace(path)
+                    self.assertEqual(json.loads(self.request(port, "/v1/models")[1]), snapshot)
+                    model = bridge.CANONICAL.replace("/", "%2F")
+                    card = json.loads(self.request(port, "/v1/models/" + model)[1])
+                    self.assertEqual(card, snapshot["data"][0])
+                    self.request(port, "/v1/models/unknown", expected=404)
+                    self.request(port, "/v1/embeddings", "POST", {}, expected=404)
+                    for route in bridge.GENERATIONS | bridge.TOKENIZATION | {"/v1/responses/test/cancel"}:
+                        self.request(port, route, "POST", {"model": "aeon"}, expected=429)
+                    for route in bridge.READ_ROUTES | {"/v1/responses/test"}:
+                        self.request(port, route, expected=429)
+                    self.request(port, bridge.CHAT, "POST", {"input": "x" * 1048576}, expected=429)
+                    self.assertEqual(calls, [])
+                    path.unlink()
+                    self.request(port, bridge.CHAT, "POST", {"model": "aeon"})
+                    self.assertEqual(calls[0][1]["model"], bridge.QWEN4 if backend == "qwen4" else bridge.CANONICAL)
+
+    def test_maintenance_bad_marker_fails_closed_without_exposing_file_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guard.json"
+            self.assertIsNone(bridge.maintenance_catalog(path, True))
+            with self.backend("qwen4", 327680, path) as (port, calls):
+                def blocked():
+                    _, body = self.request(port, "/v1/models", expected=429)
+                    self.assertNotIn(b"private-value", body)
+                    self.assertNotIn(tmp.encode(), body)
+                    self.request(port, bridge.CHAT, "POST", {}, expected=429)
+                    self.assertEqual(calls, [])
+
+                for text in ("", "private-value", '{"data":[{}]}', '{"object":"list","data":[]}'):
+                    path.write_text(text)
+                    path.chmod(0o600)
+                    blocked()
+                cards = [{"id": key, "max_model_len": 327680} for key in bridge.QWEN4_MODELS]
+                path.write_text(json.dumps({"object": "list", "data": cards}))
+                self.assertEqual(json.loads(self.request(port, "/v1/models")[1])["data"], cards)
+                path.chmod(0o644)
+                blocked()
+                path.chmod(0o600)
+                real = path.with_suffix(".saved")
+                path.rename(real)
+                path.symlink_to(real)
+                blocked()
+                real.unlink()
+                blocked()
+                path.unlink()
+                os.mkfifo(path)
+                blocked()

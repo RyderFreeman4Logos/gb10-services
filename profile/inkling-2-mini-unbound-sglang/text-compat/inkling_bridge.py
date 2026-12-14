@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import os
+import stat
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
@@ -49,6 +51,7 @@ GENERATIONS = {CHAT, "/v1/completions", RESPONSES}
 TOKENIZATION = {"/tokenize", "/v1/tokenize", "/detokenize", "/v1/detokenize"}
 READ_ROUTES = {"/health", "/health_generate", "/metrics", "/get_model_info", "/model_info"}
 BODY_LIMIT = 32 * 1024 * 1024
+CATALOG_LIMIT = 1024 * 1024
 MAX_THINKING_TOKENS = 32_768
 MAX_COMPLETION_TOKENS = 50_000
 # nokeep's Unbound v1.4 chat preset. Its tokenizer accepts only four levels.
@@ -309,6 +312,51 @@ def normalize_tensorfold(body, path):
     return body
 
 
+def maintenance_catalog(path, read_catalog):
+    """Missing means live. An unsafe or unreadable marker still blocks generation."""
+    if path is None:
+        return None
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {}
+    if not read_catalog or not stat.S_ISREG(info.st_mode):
+        return {}
+    try:
+        # A deployment swaps this file atomically. Never serve a substituted
+        # symlink, special file, or an arbitrary JSON object as model metadata.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            current = os.fstat(src.fileno())
+            if (not os.path.samestat(info, current) or current.st_uid != os.getuid()
+                    or current.st_mode & 0o077 or not 0 < current.st_size <= CATALOG_LIMIT):
+                return {}
+            raw = src.read(CATALOG_LIMIT + 1)
+        if len(raw) != current.st_size:
+            return {}
+        catalog = json.loads(raw)
+        if not isinstance(catalog, dict) or catalog.get("object") != "list":
+            return {}
+        cards = catalog.get("data")
+        if not isinstance(cards, list):
+            return {}
+        ids = set()
+        for card in cards:
+            if (not isinstance(card, dict) or not isinstance(card.get("id"), str)
+                    or type(card.get("max_model_len")) is not int or card["max_model_len"] <= 0):
+                return {}
+            ids.add(card["id"])
+        if len(ids) != len(cards) or ids not in (MODELS.keys(), QWEN4_MODELS.keys()):
+            return {}
+        # Reject invalid Unicode and nonfinite numbers before sending any headers.
+        json.dumps(cards, ensure_ascii=False, allow_nan=False).encode()
+        return {"object": "list", "data": cards}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(30)
@@ -323,6 +371,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if status == 429:
+            self.send_header("Retry-After", "60")
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
@@ -336,7 +387,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_proxy()
 
-    def read_json(self):
+    def read_body(self):
         if self.headers.get("Transfer-Encoding") is not None:
             raise RequestError(400, "Expected a request with Content-Length.")
         try:
@@ -347,10 +398,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Invalid Content-Length.")
         if length > BODY_LIMIT:
             raise RequestError(413, "Request body exceeds 32 MiB.")
-        try:
-            return json.loads(self.rfile.read(length))
-        except (ValueError, RecursionError) as exc:
-            raise RequestError(400, "Invalid JSON request.") from exc
+        return self.rfile.read(length)
+
+    def maintenance_reply(self, catalog, path, model_list):
+        if catalog:
+            if model_list:
+                self.send_json(200, catalog)
+                return
+            model = unquote(path[len("/v1/models/"):])
+            for card in catalog["data"]:
+                if card["id"] == model:
+                    self.send_json(200, card)
+                    return
+            self.send_error_json(404, "The requested model does not exist.")
+            return
+        self.send_json(429, {"error": {
+            "message": "Text generation is temporarily paused for maintenance. Retry in 60 seconds.",
+            "type": "rate_limit_error",
+        }})
 
     def handle_proxy(self):
         self.close_connection = True
@@ -373,14 +438,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
                      or (self.command == "POST" and len(response_route) == 5
                          and response_route[3] and response_route[4] == "cancel"))
             )
-            if self.command == "POST" and path in GENERATIONS | TOKENIZATION:
-                payload = normalize(self.read_json(), path, qwen4=qwen4, context_length=self.server.context_length)
+            is_request = self.command == "POST" and path in GENERATIONS | TOKENIZATION
+            if not is_request and not is_response_action and not (
+                self.command == "GET" and (is_models or path in READ_ROUTES)
+            ):
+                raise RequestError(404, "Route not found.")
+            # Drain valid uploads before replying so clients see the 429 rather
+            # than a connection reset, including clients sending long histories.
+            raw = self.read_body() if is_request else None
+            catalog = maintenance_catalog(self.server.maintenance_file, is_models)
+            if catalog is not None:
+                started = True
+                self.maintenance_reply(catalog, path, model_list)
+                return
+            if is_request:
+                try:
+                    parsed = json.loads(raw)
+                except (ValueError, RecursionError) as exc:
+                    raise RequestError(400, "Invalid JSON request.") from exc
+                payload = normalize(parsed, path, qwen4=qwen4, context_length=self.server.context_length)
                 if tensorfold:
                     payload = normalize_tensorfold(payload, path)
                 body = json.dumps(payload, ensure_ascii=False).encode()
                 headers["Content-Type"] = "application/json"
-            elif not is_response_action and not (self.command == "GET" and (is_models or path in READ_ROUTES)):
-                raise RequestError(404, "Route not found.")
 
             upstream_path = self.path
             if is_models or model_info:
@@ -504,13 +584,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
-                context_length=QWEN4_CONTEXT):
+                context_length=QWEN4_CONTEXT, maintenance_file=None):
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds
     server.backend_kind = backend_kind
     server.context_length = context_length
+    server.maintenance_file = maintenance_file
     return server
 
 
@@ -522,14 +603,17 @@ def main():
     parser.add_argument("--backend-port", type=int, default=30000)
     parser.add_argument("--backend-kind", choices=("sglang", "tensorfold", "qwen4"), default="sglang")
     parser.add_argument("--context-length", type=int, default=QWEN4_CONTEXT, help="Qwen4 model context limit")
+    parser.add_argument("--maintenance-file", help="Absolute path to the temporary, private /v1/models snapshot")
     parser.add_argument("--timeout", type=float, default=1800, help="Upstream read timeout in seconds")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     if args.context_length < 2:
         parser.error("--context-length must be at least two")
+    if args.maintenance_file is not None and not os.path.isabs(args.maintenance_file):
+        parser.error("--maintenance-file must be an absolute path")
     with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout,
-                     args.backend_kind, args.context_length) as server:
+                     args.backend_kind, args.context_length, args.maintenance_file) as server:
         server.serve_forever()
 
 
