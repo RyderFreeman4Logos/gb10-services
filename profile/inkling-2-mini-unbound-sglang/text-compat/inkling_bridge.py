@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expose Inkling under its canonical and legacy model names."""
+"""Keep existing OpenAI clients working across Inkling and Qwen4 backends."""
 
 import argparse
 import json
@@ -8,6 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 CANONICAL = "nokeepai/Inkling-2-Mini-Unbound"
+QWEN4 = "nokeepai/Qwen4-35B-A3B-Unbound"
+QWEN4_ATTRIBUTION = "Qwen4-35B-A3B-Unbound by nokeep (https://nokeep.ai)"
+QWEN4_CONTEXT = 262_144
 RUNBOOK_ALIAS = "inkling-2-mini-uncensored"
 LEGACY = "abliterated-qwen-latest-27b"
 LEGACY_RAW = ("aeon", "aeon-ultimate", f"{LEGACY}-nvfp4")
@@ -20,6 +23,11 @@ MODELS = {
     **LEGACY_ALIAS_EFFORTS,
     f"{LEGACY}-medium": "max",
     **{f"{CANONICAL}-{effort}": effort for effort in EFFORTS},
+}
+QWEN4_MODELS = {
+    QWEN4: None,
+    **{f"{QWEN4}-{effort}": effort for effort in EFFORTS},
+    **MODELS,
 }
 # Exact samples injected by the old guard for its three fixed Qwen aliases.
 OLD_GUARD_SAMPLING = {
@@ -43,6 +51,14 @@ READ_ROUTES = {"/health", "/health_generate", "/metrics", "/get_model_info", "/m
 BODY_LIMIT = 32 * 1024 * 1024
 MAX_THINKING_TOKENS = 32_768
 MAX_COMPLETION_TOKENS = 50_000
+# nokeep's Unbound v1.4 chat preset. Its tokenizer accepts only four levels.
+# The intermediate caps are local policy for the existing seven client tiers.
+QWEN4_SAMPLING = {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "repetition_penalty": 1.0}
+QWEN4_EFFORTS = {
+    "none": ("off", 0), "minimal": ("low", 1024), "low": ("low", 5000),
+    "medium": ("high", 8192), "high": ("high", 16384),
+    "xhigh": ("xhigh", 24576), "max": ("xhigh", MAX_THINKING_TOKENS),
+}
 
 
 class RequestError(Exception):
@@ -51,14 +67,15 @@ class RequestError(Exception):
         self.status = status
 
 
-def normalize(body, path):
+def normalize(body, path, *, qwen4=False, context_length=QWEN4_CONTEXT):
     if not isinstance(body, dict):
         raise RequestError(400, "Expected a JSON object.")
+    models = QWEN4_MODELS if qwen4 else MODELS
     model = body.get("model")
-    if model is not None and (not isinstance(model, str) or model not in MODELS):
+    if model is not None and (not isinstance(model, str) or model not in models):
         raise RequestError(404, "The requested model does not exist.")
     if model is not None or path in GENERATIONS:
-        body["model"] = CANONICAL
+        body["model"] = QWEN4 if qwen4 else CANONICAL
 
     if path in ("/detokenize", "/v1/detokenize"):
         return body
@@ -95,19 +112,21 @@ def normalize(body, path):
         ):
             for key in OLD_GUARD_FIELDS:
                 body.pop(key)
-    if legacy_model or guard_disabled:
+    if (legacy_model and (not qwen4 or thinking_budget == 0)) or guard_disabled:
         body.pop("thinking_token_budget", None)
 
     template_thinking = template.pop("enable_thinking", None)
     if not guard_disabled and template_thinking is not None:
         thinking = template_thinking
-    fixed_effort = MODELS.get(model)
+    fixed_effort = models.get(model)
     if fixed_effort is not None:
         effort = fixed_effort
     elif native_effort is not None:
         effort = native_effort
     elif effort is None and thinking is False:
         effort = "none"
+    if qwen4:
+        return normalize_qwen4(body, path, effort, template, context_length)
     if effort is not None:
         if isinstance(effort, str):
             effort = effort.strip().lower()
@@ -138,6 +157,103 @@ def normalize(body, path):
             if body.get(key) is None:
                 body[key] = value
     return body
+
+
+def normalize_qwen4(body, path, effort, template, context_length):
+    """Map aliases to tokenizer settings and vLLM's native reasoning limit."""
+    if isinstance(effort, str):
+        effort = effort.strip().lower()
+    elif effort is None:
+        effort = "low"
+    elif type(effort) in (int, float) and 0 <= effort <= 0.99:
+        effort = EFFORTS[round(effort * (len(EFFORTS) - 1))]
+    else:
+        raise RequestError(400, "Invalid reasoning effort.")
+    if effort == "off":
+        effort = "none"
+    if effort not in QWEN4_EFFORTS:
+        raise RequestError(400, "Invalid reasoning effort.")
+    level, budget = QWEN4_EFFORTS[effort]
+    # The top-level Responses effort would override the native template value.
+    if path == RESPONSES and isinstance(body.get("reasoning"), dict):
+        body["reasoning"].pop("effort", None)
+        if not body["reasoning"]:
+            body.pop("reasoning")
+
+    if path in GENERATIONS:
+        for field, default in QWEN4_SAMPLING.items():
+            if body.get(field) is None:
+                body[field] = default
+        # Never leave a second, larger limit that vLLM can prefer to our cap.
+        limit = min(MAX_COMPLETION_TOKENS, context_length - 1)
+        for field in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+            value = body.pop(field, None)
+            if value is not None:
+                if type(value) is not int or value <= 0:
+                    raise RequestError(400, f"Invalid {field}.")
+                limit = min(limit, value)
+        body["max_output_tokens" if path == RESPONSES else "max_tokens"] = limit
+
+        budgets = [body.pop("thinking_token_budget", None), body.pop("thinking_budget", None)]
+        params = body.get("custom_params")
+        if isinstance(params, dict):
+            budgets.append(params.pop("inkling_thinking_budget", None))
+            if not params:
+                body.pop("custom_params")
+        # Keep at least one third for the visible reply on smaller requests.
+        budget = min(budget, limit * 2 // 3)
+        for value in budgets:
+            if value is not None:
+                if type(value) is not int or value < -1:
+                    raise RequestError(400, "Invalid thinking token budget.")
+                if value >= 0:
+                    budget = min(budget, value)
+        if budget:
+            body["thinking_token_budget"] = budget
+        else:
+            level = "off"
+
+    if path in (CHAT, RESPONSES) or path in TOKENIZATION and "messages" in body:
+        template.update(enable_thinking=level != "off", reasoning_effort=level)
+        body["chat_template_kwargs"] = template
+    return body
+
+
+def qwen4_chat_bytes(data):
+    """Return one vLLM chat object with the reasoning field expected by Guard."""
+    if b'"reasoning"' not in data:
+        return data
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return data
+    if not isinstance(obj, dict) or not isinstance(obj.get("choices"), list):
+        return data
+    changed = False
+    for choice in obj["choices"]:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("delta") or choice.get("message")
+        if isinstance(message, dict) and "reasoning" in message:
+            # Guard concatenates both fields, so emitting both would duplicate tokens.
+            value = message.pop("reasoning")
+            if message.get("reasoning_content") is None:
+                message["reasoning_content"] = value
+            changed = True
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() if changed else data
+
+
+def relay_qwen4_events(upstream, downstream):
+    # vLLM sends a single JSON object per SSE data line, independently of HTTP chunks.
+    while line := upstream.readline(BODY_LIMIT + 1):
+        if len(line) > BODY_LIMIT:
+            raise ValueError("Event exceeds the response limit.")
+        if line.startswith(b"data:"):
+            data = line[5:].rstrip(b"\r\n")
+            translated = qwen4_chat_bytes(data)
+            if translated != data:
+                line = b"data: " + translated + line[5 + len(data):]
+        downstream.write(line)
 
 
 def inkling_runtime_limits(metrics, nominal_context):
@@ -246,7 +362,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             model_detail = path.startswith("/v1/models/")
             is_models = self.command == "GET" and (model_list or model_detail)
             tensorfold = self.server.backend_kind == "tensorfold"
-            tensorfold_info = tensorfold and self.command == "GET" and path in {"/get_model_info", "/model_info"}
+            qwen4 = self.server.backend_kind == "qwen4"
+            model_info = (tensorfold or qwen4) and self.command == "GET" and path in {"/get_model_info", "/model_info"}
             body = None
             headers = {}
             response_route = path.split("/")
@@ -257,7 +374,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                          and response_route[3] and response_route[4] == "cancel"))
             )
             if self.command == "POST" and path in GENERATIONS | TOKENIZATION:
-                payload = normalize(self.read_json(), path)
+                payload = normalize(self.read_json(), path, qwen4=qwen4, context_length=self.server.context_length)
                 if tensorfold:
                     payload = normalize_tensorfold(payload, path)
                 body = json.dumps(payload, ensure_ascii=False).encode()
@@ -266,10 +383,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 raise RequestError(404, "Route not found.")
 
             upstream_path = self.path
-            if is_models or tensorfold_info:
+            if is_models or model_info:
                 upstream_path = "/v1/models"
-            elif tensorfold and path == "/health_generate":
+            elif (tensorfold or qwen4) and path == "/health_generate":
                 upstream_path = "/health"
+            elif qwen4 and path in TOKENIZATION:
+                upstream_path = upstream_path.removeprefix("/v1")
             conn = HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=10)
             conn.connect()
             conn.sock.settimeout(self.server.backend_timeout)
@@ -279,26 +398,48 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 data = self.model_metadata(upstream, path, model_list)
                 self.send_json(200, data)
                 return
-            if tensorfold_info and upstream.status == 200:
-                card = self.model_metadata(upstream, f"/v1/models/{CANONICAL}", False)
+            if model_info and upstream.status == 200:
+                model = QWEN4 if qwen4 else CANONICAL
+                card = self.model_metadata(upstream, f"/v1/models/{model}", False)
                 self.send_json(200, {
-                    "served_model_name": CANONICAL,
-                    "model_type": "inkling2_loop",
-                    "architectures": ["Inkling2LoopForConditionalGeneration"],
+                    "served_model_name": model,
+                    "model_type": "qwen4_moe" if qwen4 else "inkling2_loop",
+                    "architectures": ["Qwen4MoeForConditionalGeneration" if qwen4 else "Inkling2LoopForConditionalGeneration"],
                     "is_generation": True,
                     "context_length": card["context_length"],
                     "max_model_len": card["max_model_len"],
-                    "preferred_sampling_params": DEFAULT_SAMPLING,
+                    "preferred_sampling_params": QWEN4_SAMPLING if qwen4 else DEFAULT_SAMPLING,
+                    **({"attribution": QWEN4_ATTRIBUTION} if qwen4 else {}),
                 })
+                return
+
+            translate = qwen4 and path == CHAT and upstream.status == 200 and not upstream.getheader("Content-Encoding")
+            events = upstream.getheader("Content-Type", "").split(";")[0].strip() == "text/event-stream"
+            if translate and not events:
+                data = upstream.read(BODY_LIMIT + 1)
+                if len(data) > BODY_LIMIT:
+                    raise RequestError(502, "The model response exceeds 32 MiB.")
+                data = qwen4_chat_bytes(data)
+                started = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
 
             started = True
             self.send_response(upstream.status)
             for name in ("Content-Type", "Content-Length", "Content-Encoding", "Retry-After"):
+                if translate and name == "Content-Length":
+                    continue
                 value = upstream.getheader(name)
                 if value is not None:
                     self.send_header(name, value)
             self.end_headers()
+            if translate:
+                relay_qwen4_events(upstream, self.wfile)
+                return
             while chunk := upstream.read1(65536):
                 self.wfile.write(chunk)
         except RequestError as exc:
@@ -319,14 +460,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def model_metadata(self, upstream, path, model_list):
         data = json.load(upstream)
-        card = next((card for card in data["data"] if card.get("id") == CANONICAL), None)
-        if card is None or not isinstance(card.get("max_model_len"), int):
-            raise RequestError(502, "The model server did not report Inkling context metadata.")
+        qwen4 = self.server.backend_kind == "qwen4"
+        canonical = QWEN4 if qwen4 else CANONICAL
+        models = QWEN4_MODELS if qwen4 else MODELS
+        card = next((card for card in data.get("data", []) if card.get("id") == canonical), None)
+        if card is None or type(card.get("max_model_len")) is not int:
+            raise RequestError(502, "The model server did not report context metadata.")
         model = unquote(path[len("/v1/models/"):])
-        if not model_list and model not in MODELS:
+        if not model_list and model not in models:
             raise RequestError(404, "The requested model does not exist.")
         nominal = card["max_model_len"]
-        if self.server.backend_kind == "tensorfold":
+        if qwen4:
+            card["attribution"] = QWEN4_ATTRIBUTION
+            limits = (min(nominal, self.server.context_length), None)
+        elif self.server.backend_kind == "tensorfold":
             limits = (nominal, None)
         else:
             limits = inkling_runtime_limits(self.read_metadata("/metrics"), nominal)
@@ -336,11 +483,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         context, input_limit = limits
         if type(context) is not int or not 0 < context <= nominal:
             raise RequestError(502, "The model server did not report its effective context length.")
-        card = {**card, "root": CANONICAL, "max_model_len": context, "context_length": context}
+        card = {**card, "root": canonical, "max_model_len": context, "context_length": context}
         if type(input_limit) is int and 0 < input_limit <= context:
             card["max_input_tokens"] = input_limit
         if model_list:
-            return {**data, "data": [{**card, "id": name} for name in MODELS]}
+            return {**data, "data": [{**card, "id": name} for name in models]}
         return {**card, "id": model}
 
     def read_metadata(self, path):
@@ -356,12 +503,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             info_connection.close()
 
 
-def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang"):
+def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
+                context_length=QWEN4_CONTEXT):
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds
     server.backend_kind = backend_kind
+    server.context_length = context_length
     return server
 
 
@@ -371,12 +520,16 @@ def main():
     parser.add_argument("--port", type=int, default=18010)
     parser.add_argument("--backend-host", default="127.0.0.1")
     parser.add_argument("--backend-port", type=int, default=30000)
-    parser.add_argument("--backend-kind", choices=("sglang", "tensorfold"), default="sglang")
+    parser.add_argument("--backend-kind", choices=("sglang", "tensorfold", "qwen4"), default="sglang")
+    parser.add_argument("--context-length", type=int, default=QWEN4_CONTEXT, help="Qwen4 model context limit")
     parser.add_argument("--timeout", type=float, default=1800, help="Upstream read timeout in seconds")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout, args.backend_kind) as server:
+    if args.context_length < 2:
+        parser.error("--context-length must be at least two")
+    with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout,
+                     args.backend_kind, args.context_length) as server:
         server.serve_forever()
 
 

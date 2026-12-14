@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import threading
 import unittest
@@ -15,6 +16,13 @@ spec = importlib.util.spec_from_file_location("inkling_bridge", BRIDGE)
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
 SSE = b'data: {"choices":[{"delta":{"reasoning_content":"test"}}]}\n\ndata: [DONE]\n\n'
+QWEN4_SSE = (
+    b': keep-alive\r\n\r\n'
+    b'data: {"choices":[{"delta":{"reasoning":"test"}}]}\r\n\r\n'
+    b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}\n\n'
+    b'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\n'
+    b'data: {"choices":[],"usage":{"completion_tokens":7}}\n\ndata: [DONE]\n\n'
+)
 
 
 class Backend(BaseHTTPRequestHandler):
@@ -36,7 +44,7 @@ class Backend(BaseHTTPRequestHandler):
             self.send(b'{"max_req_len":131072,"max_req_input_len":131066}')
         elif self.path == "/v1/models":
             self.send(json.dumps({"data": [
-                {"id": bridge.CANONICAL, "max_model_len": 393216},
+                {"id": self.server.model, "max_model_len": 393216},
             ]}).encode())
         elif self.path == "/health":
             self.send(b'{"status":"ok","max_batch_size":8}')
@@ -47,9 +55,17 @@ class Backend(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         payload = json.loads(self.rfile.read(length)) if length else None
         self.server.calls.append((self.path, payload))
-        if payload and payload.get("stream"):
+        if self.server.model == bridge.QWEN4 and self.path == bridge.CHAT:
+            if payload.get("stream"):
+                self.send(QWEN4_SSE, "text/event-stream; charset=utf-8")
+            else:
+                self.send(json.dumps({"choices": [{"message": {
+                    "role": "assistant", "reasoning": "test", "content": "answer",
+                    "tool_calls": payload.get("tools", []),
+                }}]}).encode())
+        elif payload and payload.get("stream"):
             self.send(SSE, "text/event-stream")
-        elif self.path == "/v1/tokenize":
+        elif self.path in ("/v1/tokenize", "/tokenize"):
             self.send(b'{"tokens":[42],"count":1,"max_model_len":393216}')
         else:
             self.send(b'{"ok":true}')
@@ -72,6 +88,7 @@ class BridgeTest(unittest.TestCase):
     def backend(self, *kind):
         with serve(ThreadingHTTPServer(("127.0.0.1", 0), Backend)) as upstream:
             upstream.calls = []
+            upstream.model = bridge.QWEN4 if kind and kind[0] == "qwen4" else bridge.CANONICAL
             server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", upstream.server_port, 2, *kind)
             with serve(server) as server:
                 yield server.server_port, upstream.calls
@@ -171,3 +188,134 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(payload["thinking_token_budget"], 50000)
             self.assertNotIn("thinking_budget", payload)
             self.assertNotIn("max_tokens", payload)
+
+    def test_qwen4_catalog_preserves_old_names_and_publishes_real_limits(self):
+        for configured in (262144, 327680, 524288):
+            with self.subTest(configured=configured), self.backend("qwen4", configured) as (port, calls):
+                _, raw = self.request(port, "/v1/models")
+                cards = json.loads(raw)["data"]
+                self.assertEqual(len(cards), len(bridge.MODELS) + 8)
+                self.assertEqual({c["id"] for c in cards}, set(bridge.QWEN4_MODELS))
+                self.assertTrue(set(bridge.MODELS).issubset(bridge.QWEN4_MODELS))
+                expected = min(configured, 393216)
+                for card in cards:
+                    self.assertEqual(card["root"], bridge.QWEN4)
+                    self.assertEqual(card["max_model_len"], expected)
+                    self.assertEqual(card["context_length"], expected)
+                    self.assertIn("Qwen4-35B-A3B-Unbound by nokeep", card["attribution"])
+                    self.assertIn("https://nokeep.ai", card["attribution"])
+                _, raw = self.request(port, "/v1/models/" + bridge.CANONICAL.replace("/", "%2F") + "-max")
+                self.assertEqual(json.loads(raw)["id"], bridge.CANONICAL + "-max")
+                _, raw = self.request(port, "/model_info")
+                info = json.loads(raw)
+                self.assertEqual(info["model_type"], "qwen4_moe")
+                self.assertEqual(info["context_length"], expected)
+                self.assertEqual(info["preferred_sampling_params"]["temperature"], 0.7)
+                self.request(port, "/health_generate")
+                self.assertEqual([p for p, _ in calls], ["/v1/models"] * 3 + ["/health"])
+
+    def test_qwen4_legacy_medium_matches_max_through_guard(self):
+        with self.backend("qwen4") as (port, calls):
+            for path, field in ((bridge.CHAT, "max_tokens"), (bridge.RESPONSES, "max_output_tokens")):
+                payloads = []
+                for model in (bridge.QWEN4 + "-max", bridge.CANONICAL + "-max", bridge.LEGACY + "-medium"):
+                    self.request(port, path, "POST", {
+                        "model": model,
+                        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
+                        "thinking_token_budget": 0, "max_completion_tokens": 99000,
+                    })
+                    payloads.append(calls[-1][1])
+                self.assertEqual(payloads, [payloads[0]] * 3)
+                sent = payloads[0]
+                self.assertEqual(sent["model"], bridge.QWEN4)
+                self.assertEqual(sent["thinking_token_budget"], 32768)
+                self.assertEqual(sent[field], 50000)
+                self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": True, "reasoning_effort": "xhigh"})
+                self.assertNotIn("max_completion_tokens", sent)
+                self.assertNotIn("reasoning_effort", sent)
+
+    def test_qwen4_efforts_and_bounded_outputs(self):
+        for alias, native, expected in (
+            ("none", "off", None), ("minimal", "low", 1024), ("low", "low", 5000),
+            ("medium", "high", 8192), ("high", "high", 16384),
+            ("xhigh", "xhigh", 24576), ("max", "xhigh", 32768),
+        ):
+            for model in [bridge.CANONICAL, bridge.QWEN4]:
+                sent = bridge.normalize({"model": model + "-" + alias}, bridge.CHAT, qwen4=True)
+                self.assertEqual(sent["chat_template_kwargs"]["reasoning_effort"], native)
+                self.assertEqual(sent["chat_template_kwargs"]["enable_thinking"], bool(expected))
+                self.assertEqual(sent.get("thinking_token_budget"), expected)
+        sent = bridge.normalize({
+            "model": bridge.QWEN4, "reasoning": {"effort": "max", "summary": "auto"},
+            "max_output_tokens": 1024, "max_tokens": 1200, "max_completion_tokens": 768,
+            "custom_params": {"inkling_thinking_budget": 1200}, "temperature": 0.3,
+        }, bridge.RESPONSES, qwen4=True)
+        self.assertEqual(sent["reasoning"], {"summary": "auto"})
+        self.assertEqual(sent["max_output_tokens"], 768)
+        self.assertEqual(sent["thinking_token_budget"], 512)
+        self.assertEqual(sent["temperature"], 0.3)
+        self.assertNotIn("max_tokens", sent)
+        self.assertNotIn("max_completion_tokens", sent)
+        self.assertNotIn("custom_params", sent)
+        sent = bridge.normalize({
+            "model": bridge.QWEN4 + "-max", "thinking_budget": 100, "thinking_token_budget": 200,
+            "custom_params": {"inkling_thinking_budget": 32}, "max_tokens": 4000,
+        }, bridge.CHAT, qwen4=True, context_length=2048)
+        self.assertEqual(sent["thinking_token_budget"], 32)
+        self.assertEqual(sent["max_tokens"], 2047)
+        self.assertNotIn("thinking_budget", sent)
+
+    def test_qwen4_default_and_native_disable(self):
+        sent = bridge.normalize({"model": bridge.QWEN4}, bridge.CHAT, qwen4=True)
+        self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": True, "reasoning_effort": "low"})
+        self.assertEqual([sent[k] for k in ("top_p", "top_k", "temperature", "repetition_penalty")],
+                         [0.95, 20, 0.7, 1.0])
+        for controls in [
+            {"chat_template_kwargs": {"reasoning_effort": "off"}}, {"enable_thinking": False},
+            {"thinking_token_budget": 0}, {"model": bridge.LEGACY + "-none"},
+            {"model": bridge.LEGACY + "-nvfp4", "thinking_token_budget": 0,
+             "chat_template_kwargs": {"enable_thinking": False},
+             **dict(zip(bridge.OLD_GUARD_FIELDS, bridge.OLD_GUARD_SAMPLING["none"]))},
+        ]:
+            sent = bridge.normalize({"model": bridge.QWEN4, **controls}, bridge.CHAT, qwen4=True)
+            self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": False, "reasoning_effort": "off"})
+            self.assertNotIn("thinking_token_budget", sent)
+        for bad in ({"max_tokens": -1}, {"thinking_token_budget": True}, {"reasoning_effort": "huge"},
+                    {"reasoning_effort": {}}, {"model": "unknown"}):
+            with self.assertRaises(bridge.RequestError):
+                bridge.normalize(bad, bridge.CHAT, qwen4=True)
+        with self.assertRaises(bridge.RequestError):
+            bridge.normalize({"model": bridge.QWEN4}, bridge.CHAT)
+
+    def test_qwen4_tokenizer_and_responses_routes(self):
+        with self.backend("qwen4") as (port, calls):
+            _, raw = self.request(port, "/v1/tokenize", "POST", {
+                "model": bridge.LEGACY + "-medium", "messages": [{"role": "user", "content": "test"}],
+            })
+            self.assertEqual(json.loads(raw)["count"], 1)
+            self.assertEqual(calls[-1][0], "/tokenize")
+            self.assertEqual(calls[-1][1]["chat_template_kwargs"]["reasoning_effort"], "xhigh")
+            self.assertNotIn("thinking_token_budget", calls[-1][1])
+            self.request(port, "/v1/detokenize", "POST", {"model": "aeon", "tokens": [42]})
+            self.assertEqual(calls[-1], ("/detokenize", {"model": bridge.QWEN4, "tokens": [42]}))
+            _, raw = self.request(port, bridge.RESPONSES, "POST", {"model": "aeon", "stream": True})
+            self.assertEqual(raw, SSE)
+
+    def test_qwen4_chat_reasoning_and_tools(self):
+        with self.backend("qwen4") as (port, calls):
+            tools = [{"type": "function", "function": {"name": "test", "parameters": {"type": "object"}}}]
+            _, raw = self.request(port, bridge.CHAT, "POST", {
+                "model": bridge.QWEN4, "tools": tools, "tool_choice": "auto",
+            })
+            self.assertEqual(calls[-1][1]["tools"], tools)
+            self.assertEqual(calls[-1][1]["tool_choice"], "auto")
+            msg = json.loads(raw)["choices"][0]["message"]
+            self.assertEqual(msg["content"], "answer")
+            self.assertEqual(msg["reasoning_content"], "test")
+            self.assertNotIn("reasoning", msg)
+            self.assertEqual(msg["tool_calls"], tools)
+            _, raw = self.request(port, bridge.CHAT, "POST", {"model": "aeon", "stream": True})
+            self.assertEqual(raw, QWEN4_SSE.replace(b'"reasoning":', b'"reasoning_content":'))
+            stream = io.BytesIO()
+            bridge.relay_qwen4_events(io.BytesIO(SSE), stream)
+            self.assertEqual(stream.getvalue(), SSE)
