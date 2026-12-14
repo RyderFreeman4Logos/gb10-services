@@ -216,8 +216,10 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(calls[-1][1]["max_tokens"], 129 if raw else 393215)
                 self.assertEqual(calls[-1][1]["temperature"], 0.3 if raw else 1.0)
                 self.assertEqual(calls[-1][1].get("thinking_token_budget"), None if raw else 262143)
-            self.request(port, "/v1/tokenize", "POST", {"model": bridge.QWEN4, "prompt": "x"})
-            self.assertEqual(calls[-1][1]["model"], bridge.AEON4)
+            for name in (bridge.QWEN4, bridge.AEON4):
+                self.request(port, "/v1/tokenize", "POST", {"model": name, "prompt": "x"})
+                self.assertEqual(calls[-1][0], "/tokenize")
+                self.assertEqual(calls[-1][1]["model"], bridge.AEON4)
         with self.backend("qwen4") as (port, _):
             self.request(port, bridge.CHAT, "POST", {"model": bridge.AEON4}, expected=404)
 

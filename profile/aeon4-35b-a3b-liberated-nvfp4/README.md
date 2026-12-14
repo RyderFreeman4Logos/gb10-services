@@ -31,7 +31,7 @@ cold reads slow. The author's throughput measurements do not qualify this setup.
 
 The [existing Guard policy](../qwen4-35b-a3b-unbound-nvfp4/README.md)
 continues to apply. The canonical ID is
-`AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4`. `qwen-27b-latest` and the public
+`AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4`. This ID, `qwen-27b-latest` and the public
 27B legacy spellings use xhigh, native thinking with explicit history,
 temperature 1.0, top-p 0.95, top-k 20, zero min-p and penalties, no fixed
 seed and no minimum output. For P template tokens the response limit G is
@@ -60,6 +60,10 @@ to the acceptance scripts.
    MTP progress, alias behavior, shared admission and retrieval at 262144,
    524288 and 1048576. Each qualifying window reserves 256 output tokens.
    Only an idle 60-second plateau inside the limits can be promoted.
+   Keep both trial overlays in the runtime directory with automatic engine
+   restarts disabled until all public checks have passed. Promotion installs
+   the persistent drop-ins and enables restart on failure without reloading
+   model weights. A different invocation is never stopped by rollback.
 4. Use `~/.local/state/gb10-aeon4-20261214/latest-cutover` to locate the
    receipt directory. Require `deploy.ok`, the post-switch catalog,
    Guard checks and unchanged pooling invocations before claiming success.

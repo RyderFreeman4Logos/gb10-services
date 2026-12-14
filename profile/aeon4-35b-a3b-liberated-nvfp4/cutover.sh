@@ -18,6 +18,7 @@ oldbridge="$base/$proxy.d/90-qwen4.conf"
 target="$base/$unit.d/95-aeon4.conf"
 proxyfile="$base/$proxy.d/95-aeon4.conf"
 trial="$runtime/systemd/user/$unit.d/96-aeon4-trial.conf"
+trialproxy="$runtime/systemd/user/$proxy.d/96-aeon4-trial.conf"
 gate="$runtime/systemd/user/$proxy.d/97-aeon4-maintenance.conf"
 lib="$HOME/.local/lib/aeon4-liberated"
 get() { curl -fsS --noproxy '*' --max-time 6 "$1"; }
@@ -130,7 +131,7 @@ verify_source() {
         bcea66a71edf721475ee1dfcd4a61554748fb835518082ce2b1e9c800acbbbda "$HOME/.local/lib/qwen4-unbound/inkling_bridge.py" \
         10e6f818296d26a31a49ebb08d28e0434f92010c2b52d936755d63397e7a23b5 "$HOME/.local/lib/qwen4-unbound/verify_scope.py" | sha256sum --check --quiet
     local f
-    for f in "$gate" "$trial" "$target" "$proxyfile"; do [[ ! -e "$f" && ! -L "$f" ]]; done
+    for f in "$gate" "$trial" "$trialproxy" "$target" "$proxyfile"; do [[ ! -e "$f" && ! -L "$f" ]]; done
     sys is-active --quiet "$unit"
     sys is-active --quiet "$proxy"
     sys is-active --quiet gb10-thermal.service
@@ -152,6 +153,9 @@ docker image inspect --platform linux/arm64 "$image" --format '{{.Id}} {{.Os}} {
 [[ $# == 1 && ( "$1" == --preflight || "$1" == --deploy ) ]]
 # The image is never run for this step. Use the two pinned hashes to make
 # sure the one-module backport cannot be applied to a different release.
+[[ ! -L "$state" ]]
+mkdir -p "$state"
+[[ -d "$state" && -O "$state" ]]
 check=$(mktemp -d "$state/protocol.XXXXXXXX")
 (
     cid=$(docker create --pull=never --network none --read-only --entrypoint vllm "$image" --version)
@@ -184,13 +188,16 @@ open_bridge() {
     return 1
 }
 restarted=0
+gate_inv=""
 maintenance() {
     put "$run/gate.conf" "$gate" && sys daemon-reload || return 1
     # Re-check after source verification and daemon-reload, immediately before
     # the legacy process without a live maintenance marker is exchanged.
     drain || return 1
+    if (( restoring )); then ours_or_down || return 1; fi
     restarted=1
     sys restart "$proxy" || return 1
+    gate_inv=$(inv "$proxy") || return 1
     local code
     for _ in {1..30}; do
         code=$(curl -sS --noproxy '*' --max-time 4 -o /dev/null -w '%{http_code}' \
@@ -228,6 +235,18 @@ ours_or_down() {
     current=$(inv "$unit") || return 1
     [[ "$mode" == failed || "$mode" == inactive || ( -n "$candidate" && "$current" == "$candidate" ) ]]
 }
+defer() {
+    # Leave an external bridge alone. Undo our own temporary maintenance
+    # overlay when a public generation changes during rollback.
+    if (( public )) && [[ -f "$gate" ]] && cmp -s "$gate" "$run/gate.conf"; then
+        if [[ -n $gate_inv && $(inv "$proxy") == "$gate_inv" ]]; then
+            open_bridge || date -Is >"$run/reopen.failed"
+        else
+            rm -f -- "$gate" && sys daemon-reload
+        fi
+    fi
+    date -Is >"$run/rollback.deferred"
+}
 guard_restored() {
     local deadline=$((SECONDS + 75))
     while ((SECONDS < deadline)); do
@@ -242,7 +261,7 @@ rollback() {
     set +e
     restoring=1
     date -Is >"$run/rollback.start"
-    if (( ! replacing )); then
+    if (( ! replacing )) || { [[ $(inv "$unit") == "$before" ]] && sys is-active --quiet "$unit"; }; then
         if ! rm -f -- "$gate" || ! sys daemon-reload; then
             date -Is >"$run/rollback.failed"
         elif (( ! restarted )); then
@@ -255,15 +274,22 @@ rollback() {
         fi
         exit "$rc"
     fi
-    if [[ "$public" == 1 ]] && ! { drain && maintenance && drain; }; then
-        date -Is >"$run/rollback.deferred"
+    if ! ours_or_down; then
+        defer
         exit "$rc"
+    fi
+    if (( public )); then
+        gate_inv=""
+        if ! { drain && ours_or_down && maintenance && drain; }; then
+            defer
+            exit "$rc"
+        fi
     fi
     if ! ours_or_down; then
-        date -Is >"$run/rollback.deferred"
+        defer
         exit "$rc"
     fi
-    if life stop && rm -f -- "$trial" "$target" "$proxyfile" &&
+    if life stop && rm -f -- "$trial" "$trialproxy" "$target" "$proxyfile" &&
        restore_thermal && sys daemon-reload && released 67 && life start --reset-failed && ready "$engine" &&
        python3 -I "$HOME/.local/lib/qwen4-unbound/verify_scope.py" --check &&
        open_bridge && models "$bridge" >"$run/bridge.restored" && cmp "$run/bridge.before" "$run/bridge.restored" &&
@@ -286,8 +312,9 @@ drain
 neighbors >"$run/neighbors.drained"
 cmp "$run/neighbors.before" "$run/neighbors.drained"
 [[ $(inv "$unit") == "$before" ]]
-life stop
 replacing=1
+life stop
+previous=$before
 # The heat controller changes only while the text container is absent.
 thermal_changed=1
 set_thermal "$profile/gb10_thermal.py"
@@ -303,12 +330,16 @@ for pass in 1 2 3; do
     released 67
     sys is-active --quiet gb10-thermal.service
     life start --reset-failed
-    for _ in {1..50}; do
-        candidate=$(inv "$unit")
-        if [[ $candidate =~ ^[0-9a-f]{32}$ ]]; then break; fi
+    # Asynchronous start can report the previous invocation temporarily.
+    for _ in {1..300}; do
+        current=$(inv "$unit")
+        if [[ $current =~ ^[0-9a-f]{32}$ && $current != "$before" && $current != "$previous" ]]; then
+            candidate=$current
+            break
+        fi
         sleep 0.1
     done
-    [[ $candidate =~ ^[0-9a-f]{32}$ && $candidate != "$before" ]]
+    [[ -n $candidate ]]
     ready "$engine"
     [[ $(inv "$unit") == "$candidate" ]]
     cp "$cidfile" "$attempt/cid"
@@ -336,6 +367,7 @@ for pass in 1 2 3; do
     drain
     [[ $(inv "$unit") == "$candidate" ]]
     life stop
+    previous=$candidate
     candidate=""
 done
 jq -e '.accepted and .long' "$attempt/plateau.json" >/dev/null
@@ -344,13 +376,10 @@ block=$(jq -er '.block_size' "$attempt/pool.json")
 [[ $pool =~ ^[0-9]+$ && $block =~ ^[0-9]+$ ]]
 sed -e "s/@POOL@/$pool/g" -e "s/@BLOCK@/$block/g" 95-aeon4-bridge.conf.in >"$run/bridge.conf"
 render "$kv" on-failure >"$run/accepted.conf"
-put "$run/accepted.conf" "$target"
-rm "$trial"
-put "$run/bridge.conf" "$proxyfile"
+# Keep Restart=no and both overlays volatile throughout public validation.
+put "$run/bridge.conf" "$trialproxy"
 sys daemon-reload
-cmp "$target" "$run/accepted.conf"
-[[ $(inv "$unit") == "$(cat "$attempt/invocation")" ]]
-sys show "$unit" -p DropInPaths --value | grep -F "$target" >/dev/null
+[[ $(inv "$unit") == "$candidate" && $(sys show "$unit" -p Restart --value) == no ]]
 public=1
 open_bridge
 python3 -I accept.py public >"$run/public.json"
@@ -360,5 +389,16 @@ python3 -I "$HOME/.local/bin/gb10_thermal.py" --check
 neighbors >"$run/neighbors.after"
 cmp "$run/neighbors.before" "$run/neighbors.after"
 [[ $(inv "$unit") == "$(cat "$attempt/invocation")" ]]
+put "$run/accepted.conf" "$target"
+put "$run/bridge.conf" "$proxyfile"
+cmp "$target" "$run/accepted.conf"
+cmp "$proxyfile" "$run/bridge.conf"
+rm -- "$trial" "$trialproxy"
+sys daemon-reload
+sys show "$unit" -p DropInPaths --value | grep -F "$target" >/dev/null
+sys show "$proxy" -p DropInPaths --value | grep -F "$proxyfile" >/dev/null
+[[ $(sys show "$unit" -p Restart --value) == on-failure ]]
+[[ $(inv "$unit") == "$candidate" ]]
+sys is-active --quiet "$unit"
 date -Is | tee "$run/deploy.ok"
 trap - EXIT INT TERM HUP
