@@ -1,0 +1,17 @@
+[Unit]
+Description=Temporary TensorFold CPU pacing during sustained GB10 thermal peaks
+After=basic.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -u %h/.local/bin/gb10_thermal.py
+ExecStopPost=/usr/bin/python3 -I %h/.local/bin/gb10_thermal.py --restore
+Restart=on-failure
+RestartSec=5
+WatchdogSec=15
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
