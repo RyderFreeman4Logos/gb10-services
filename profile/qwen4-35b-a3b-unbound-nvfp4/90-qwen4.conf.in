@@ -1,0 +1,33 @@
+# Overlay on the deployed TensorFold seat. Preserve the inherited cleanup,
+# CID contract, OOM priority, neighbor dependencies and no-swap policy.
+[Unit]
+Description=Qwen4-35B-A3B-Unbound by nokeep (vLLM, NVFP4, GB10)
+Documentation=https://nokeep.ai
+[Service]
+TimeoutStartSec=3900
+Restart=@RESTART@
+MemoryMax=71G
+ExecStartPre=/usr/bin/install -d -m 0700 %h/.cache/gb10-qwen4-vllm
+ExecStart=
+ExecStart=/usr/bin/docker run --cidfile=%h/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid \
+    --name vllm-aeon-ultimate-uncensored-nvfp4 --label ai.nokeep.gb10.profile=qwen4-nvfp4 \
+    --cgroup-parent app.slice --gpus all --ipc host -p 127.0.0.1:30001:8000 --pull=never \
+    --mount type=bind,src=%h/models/hf/Qwen4-35B-A3B-Unbound-NVFP4-2925ce097da1,dst=/models/qwen4,readonly \
+    --mount type=bind,src=%h/.cache/gb10-qwen4-vllm,dst=/root/.cache \
+    --ulimit memlock=-1 --ulimit stack=67108864 --memory-swappiness 0 --memory 71g --memory-swap 71g --oom-score-adj 800 \
+    -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+    -e MAX_JOBS=2 -e CMAKE_BUILD_PARALLEL_LEVEL=2 -e OMP_NUM_THREADS=2 -e VLLM_USE_RUST_FRONTEND=0 \
+    --entrypoint vllm vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286 \
+    serve /models/qwen4 --served-model-name nokeepai/Qwen4-35B-A3B-Unbound \
+    --host 0.0.0.0 --port 8000 --trust-remote-code --language-model-only \
+    --dtype bfloat16 --kv-cache-dtype auto --attention-config.indexer_kv_dtype bf16 \
+    --engram-config '{"disk_offload":true}' --disable-flashinfer-autotune \
+    --max-model-len 327680 --max-num-seqs 8 --max-num-batched-tokens 2048 \
+    --enable-chunked-prefill --enable-prefix-caching --gpu-memory-utilization 0.50 --kv-cache-memory-bytes @KV_BYTES@ \
+    --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen4 \
+    --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}'
+ExecStartPost=
+ExecStartPost=%h/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh
+ExecStartPost=/usr/bin/python3 -I %h/.local/lib/qwen4-unbound/verify_scope.py --bind
+ExecStartPost=/usr/bin/bash %h/.local/lib/inkling-tensorfold/gb10_service_ready.sh chat http://127.0.0.1:30001 nokeepai/Qwen4-35B-A3B-Unbound --deadline 3650 --chat-probe-tokens 32 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4
+ExecStartPost=-/usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/bash --noprofile --norc %h/.local/bin/gb10_retain_container_inspect.sh --snapshot-live --container vllm-aeon-ultimate-uncensored-nvfp4 --cidfile %h/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid --output %t/gb10-memory-guardian/last-aeon-ultimate-uncensored-nvfp4-inspect.json
