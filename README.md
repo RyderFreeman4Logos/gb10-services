@@ -89,13 +89,14 @@ graph TD
    remain unreadable without root. `vllm_perf_*.csv` staying up with blank
    workload columns is a separate gap, not evidence this log is complete.
 
-### TensorFold heat mitigation on the GB10
+### Text engine heat mitigation on the GB10
 
 The optional `gb10-thermal.service` reads TSOC and TGPU directly from ACPI.
-Four consecutive readings at or above 92°C on both sensors trigger temporary
-CPU pacing of the named TensorFold container. The monitor samples about once
-per second. It verifies the container ID, PID, executable name, and rootless
-Docker scope and only changes an unlimited `cpu.max` with a 100 ms period.
+When both readings stay at or above 88°C for two seconds, the monitor
+temporarily paces the text container. It samples about once per second and
+checks the container ID, name, PID and rootless Docker scope. It verifies the
+TensorFold executable or the Qwen4 profile label and vLLM launch arguments.
+It only changes an unlimited `cpu.max` with a 100 ms period.
 The temporary budget is 20 ms of CPU time per 100 ms across the whole
 container. This slows work submitted by the CPU. GPU kernels already in
 flight may keep running. Text latency may rise while pacing is active.
@@ -106,7 +107,7 @@ another interval. These thresholds are local policy. Neither the policy nor
 a thermal slowdown event establishes the cause of a host outage. The service
 does not change GPU firmware, restart containers, or alter the model settings.
 
-For the rootless TensorFold deployment, run as the service owner from the
+For either rootless text engine, run as the service owner from the
 repository root. The read-only check requires the running text container.
 
 ```sh

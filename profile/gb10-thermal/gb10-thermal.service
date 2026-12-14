@@ -1,5 +1,5 @@
 [Unit]
-Description=Temporary TensorFold CPU pacing during sustained GB10 thermal peaks
+Description=Temporary TensorFold or Qwen4 text container CPU pacing during sustained GB10 heat
 After=basic.target
 
 [Service]

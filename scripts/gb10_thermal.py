@@ -1,7 +1,8 @@
 #!/usr/bin/python3
-"""Reversibly pace the rootless TensorFold producer during sustained SoC heat."""
+"""Reversibly pace the rootless TensorFold or Qwen4 text server during SoC heat."""
 
 import fcntl
+import json
 import os
 import re
 import socket
@@ -13,6 +14,20 @@ from pathlib import Path
 
 NAME = "vllm-aeon-ultimate-uncensored-nvfp4"
 CIDFILE = Path.home() / ".local/state/gb10-vllm-cids" / (NAME + ".cid")
+PROC = Path("/proc")
+# Docker retains the launch arguments even when vLLM rewrites its process title.
+# Request only the identity fields and the four arguments that select the model.
+INSPECT = (
+    "[{{json .Id}},{{json .Name}},{{.State.Pid}},{{json .Path}},"
+    '{{json (index .Config.Labels "ai.nokeep.gb10.profile")}},'
+    "{{if and .Args (ge (len .Args) 4)}}{{json (slice .Args 0 4)}}{{else}}null{{end}}]"
+)
+QWEN4_ARGS = [
+    "serve",
+    "/models/qwen4",
+    "--served-model-name",
+    "nokeepai/Qwen4-35B-A3B-Unbound",
+]
 UID = os.getuid()
 RUNTIME = Path(f"/run/user/{UID}")
 SCOPE = Path(f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service/app.slice")
@@ -40,23 +55,25 @@ def target():
             "--type",
             "container",
             "--format",
-            "{{.Id}} {{.State.Pid}}",
+            INSPECT,
             NAME,
         ],
         text=True,
         timeout=3,
     )
-    actual, pid = record.split()
-    proc = Path("/proc") / str(int(pid))
+    actual, name, pid, entrypoint, profile, args = json.loads(record)
+    if actual != cid or name != "/" + NAME or type(pid) is not int or pid <= 0:
+        raise ValueError("text container identity changed")
+    proc = PROC / str(pid)
     group = proc.joinpath("cgroup").read_text().strip()
     expected = "0::/" + str(cpu.parent.relative_to("/sys/fs/cgroup"))
-    if (
-        actual != cid
-        or group != expected
-        or proc.joinpath("comm").read_text().strip() != "tensorfold-nati"
-    ):
-        raise ValueError("text process identity changed")
-    return cid
+    if group != expected:
+        raise ValueError("text container scope changed")
+    if profile == "qwen4-nvfp4" and entrypoint == "vllm" and args == QWEN4_ARGS:
+        return cid
+    if not profile and proc.joinpath("comm").read_text().strip() == "tensorfold-nati":
+        return cid
+    raise ValueError("text process identity changed")
 
 
 def temperatures():
@@ -116,7 +133,8 @@ def pace(cid):
 
 class Guard:
     def __init__(self):
-        self.hot = self.cool = self.until = 0
+        self.hot_since = None
+        self.cool = self.until = 0
 
     def sample(self, now, values):
         if self.until:
@@ -125,13 +143,16 @@ class Guard:
                 restore()
                 self.until = self.cool = 0
             return
-        self.hot = self.hot + 1 if values and min(values) >= 92000 else 0
-        if self.hot >= 4:
-            self.hot = 0
+        if values is None or min(values) < 88000:
+            self.hot_since = None
+        elif self.hot_since is None:
+            self.hot_since = now
+        elif now - self.hot_since >= 2:
+            self.hot_since = None
             print(f"sustained heat TSOC/TGPU (mC): {values}", flush=True)
             if pace(target()):
                 self.until = now + 20
-                print("temporary TensorFold CPU pacing active", flush=True)
+                print("temporary text container CPU pacing active", flush=True)
 
 
 def heartbeat():

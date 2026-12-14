@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,72 @@ from scripts import gb10_thermal as t
 HOT = (94000, 93200)
 COLD = (81000, 81500)
 ID = "1" * 64
+
+
+class TargetTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self.enterContext(patch.multiple(t, CIDFILE=root / "target.cid", PROC=root))
+        t.CIDFILE.write_text(ID)
+        self.proc = root / "123"
+        self.proc.mkdir()
+        self.group = "0::/" + str(t.control(ID).parent.relative_to("/sys/fs/cgroup"))
+        (self.proc / "cgroup").write_text(self.group + "\n")
+        (self.proc / "comm").write_text("VLLM::APIServer\n")
+        self.inspect = self.enterContext(patch.object(t.subprocess, "check_output"))
+        self.args = [
+            "serve",
+            "/models/qwen4",
+            "--served-model-name",
+            "nokeepai/Qwen4-35B-A3B-Unbound",
+        ]
+        self.container = [ID, "/" + t.NAME, 123, "vllm", "qwen4-nvfp4", self.args]
+
+    def test_qwen4_with_rewritten_process_title(self):
+        self.inspect.return_value = json.dumps(self.container)
+        self.assertEqual(t.target(), ID)
+        cmd = self.inspect.call_args.args[0]
+        self.assertEqual(cmd[-1], t.NAME)
+        self.assertIn("ai.nokeep.gb10.profile", cmd[-2])
+
+    def test_original_tensorfold(self):
+        (self.proc / "comm").write_text("tensorfold-nati\n")
+        self.container[3:] = [
+            "/opt/nvidia/nvidia_entrypoint.sh",
+            None,
+            ["tensorfold-native", "serve", "/models/inkling", "--name"],
+        ]
+        self.inspect.return_value = json.dumps(self.container)
+        self.assertEqual(t.target(), ID)
+
+    def test_reject_wrong_container_profile_and_invocation(self):
+        for index, bad in [
+            (0, "2" * 64),
+            (1, "/vllm-embedding"),
+            (1, "/querit-4b-vllm"),
+            (2, 0),
+            (3, "other/vllm"),
+            (4, None),
+            (4, "other"),
+            (5, None),
+            (5, ["bench", *self.args[1:]]),
+            (5, ["serve", "/models/embedding", *self.args[2:]]),
+            (5, [*self.args[:3], "reranker"]),
+        ]:
+            with self.subTest(index=index, value=bad):
+                record = self.container.copy()
+                record[index] = bad
+                self.inspect.return_value = json.dumps(record)
+                with self.assertRaises(ValueError):
+                    t.target()
+
+    def test_reject_pid_in_other_scope(self):
+        self.inspect.return_value = json.dumps(self.container)
+        (self.proc / "cgroup").write_text(self.group.replace(ID, "2" * 64))
+        with self.assertRaises(ValueError):
+            t.target()
 
 
 class ThermalTests(unittest.TestCase):
@@ -43,14 +110,23 @@ class ThermalTests(unittest.TestCase):
         self.assertFalse(t.LEASE.exists())
 
     def test_single_sensor_and_spikes(self):
-        for i in range(30):
-            self.g.sample(i, HOT if i % 4 else (97000, 91100))
+        for i, sample in enumerate([(97000, 87999), HOT, (87999, 97000), HOT, None]):
+            self.g.sample(i, sample)
         self.target.assert_not_called()
         self.assertEqual(self.cpu.read_text(), t.NORMAL)
 
+    def test_threshold_uses_elapsed_seconds(self):
+        for at in (0, 1, 1.99):
+            self.g.sample(at, (88000, 88000))
+        self.target.assert_not_called()
+        self.g.sample(2, (88000, 88000))
+        self.assertEqual(self.cpu.read_text().strip(), t.LIMIT)
+
     def test_limit_expires(self):
         self.heat()
-        self.g.sample(23, HOT)
+        self.g.sample(21, HOT)
+        self.assertEqual(self.cpu.read_text().strip(), t.LIMIT)
+        self.g.sample(22, HOT)
         self.assertEqual(self.cpu.read_text().strip(), t.NORMAL)
 
     def test_sensor_lost(self):
