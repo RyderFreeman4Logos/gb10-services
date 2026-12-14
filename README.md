@@ -89,6 +89,44 @@ graph TD
    remain unreadable without root. `vllm_perf_*.csv` staying up with blank
    workload columns is a separate gap, not evidence this log is complete.
 
+### TensorFold heat mitigation on the GB10
+
+The optional `gb10-thermal.service` reads TSOC and TGPU directly from ACPI.
+Four consecutive readings at or above 92°C on both sensors trigger temporary
+CPU pacing of the named TensorFold container. The monitor samples about once
+per second. It verifies the container ID, PID, executable name, and rootless
+Docker scope and only changes an unlimited `cpu.max` with a 100 ms period.
+The temporary budget is 20 ms of CPU time per 100 ms across the whole
+container. This slows work submitted by the CPU. GPU kernels already in
+flight may keep running. Text latency may rise while pacing is active.
+
+The default returns after three readings with both sensors at or below
+82°C, after 20 seconds, or on loss of a sensor. Sustained heat can trigger
+another interval. These thresholds are local policy. Neither the policy nor
+a thermal slowdown event establishes the cause of a host outage. The service
+does not change GPU firmware, restart containers, or alter the model settings.
+
+For the rootless TensorFold deployment, run as the service owner from the
+repository root. The read-only check requires the running text container.
+
+```sh
+python3 -I scripts/gb10_thermal.py --check
+install -m 0750 scripts/gb10_thermal.py ~/.local/bin/gb10_thermal.py
+install -m 0640 profile/gb10-thermal/gb10-thermal.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now gb10-thermal.service
+```
+
+To roll back, run `systemctl --user disable --now gb10-thermal.service` and
+repeat the read-only check. The stop handler restores only the recorded
+scope if its temporary setting still matches. Inspect activation and cleanup
+with `journalctl --user -u gb10-thermal.service`.
+
+The separate sysmon observer now filters the streaming GPU data by source
+timestamp, draining up to 32 lines per sample. If no valid sample from the
+current or previous UTC second is available it records `N/A`. For timing
+analysis also check the sampling duration and the independent freeze log.
+
 ### Integrated Guardian
 `llm-guard-proxy` owns the only automatic low-memory recovery path. The GB10
 profile samples `MemAvailable` every three seconds and sheds only the registered
