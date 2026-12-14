@@ -71,8 +71,10 @@ Long calls have a finite 48-hour deadline. The bridge sends SSE comments
 during prefill, allows one hour for the first generated delta and 300 seconds
 between subsequent deltas. Comments do not reset progress. Buffered Guard
 chat also uses an upstream stream. Direct buffered calls without deltas can
-only observe engine-wide progress, so concurrent generation can mask a stall
-until the hard deadline. A 16 MiB Guard body limit applies to the 19 public
+only observe engine-wide progress. Their initial one-hour allowance cannot
+be shortened by other requests. Positive counter deltas can extend the
+allowance by 300 seconds from the latest progress, subject to the absolute
+deadline. Concurrent work can mask a stall. Use SSE for per-request detection. A 16 MiB Guard body limit applies to the 19 public
 IDs on text-generation endpoints. On a 1M window use a 524288-token Open
 WebUI compaction threshold for the two new names. A single oversized user
 message still needs to fit.

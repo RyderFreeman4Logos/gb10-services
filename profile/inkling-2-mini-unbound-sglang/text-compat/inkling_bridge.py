@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import select
 import socket
@@ -846,21 +847,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
         peer.register(self.connection, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
         limit = start + 3600
         while not stop.wait(15):
-            now = time.monotonic()
             try:
-                metrics = self.read_metadata("/metrics")
-                generated = sum(float(line.split()[-1]) for line in metrics.splitlines()
-                                if line.startswith("vllm:generation_tokens_total{"))
-                if previous is not None and generated > previous:
-                    running = sum(float(line.split()[-1]) for line in metrics.splitlines()
-                                  if line.startswith("vllm:num_requests_running{"))
-                    if running <= 1:
-                        limit = now + 300
-                    else:
-                        limit = max(limit, now + 300)
-                previous = generated
+                counters = [float(line.split()[-1]) for line in self.read_metadata("/metrics").splitlines()
+                            if line.startswith("vllm:generation_tokens_total{")]
             except (HTTPException, OSError, ValueError):
-                pass
+                counters = []
+            if stop.is_set():
+                return
+            now = time.monotonic()
+            # A different request may finish between scrapes. Its counter delta
+            # cannot prove that this request has finished prefill. Missing data
+            # cannot be treated as a counter reset to zero either.
+            if len(counters) == 1 and math.isfinite(counters[0]) and counters[0] >= 0:
+                generated = counters[0]
+                if previous is not None and generated > previous:
+                    limit = max(limit, now + 300)
+                previous = generated
             if now >= min(start + TOTAL_SECONDS, limit) or peer.poll(0):
                 timed_out.set()
                 try:
@@ -875,6 +877,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         conn = None
         reserved = 0
         buffered_stop = None
+        buffered_worker = None
         timed_out = threading.Event()
         start = time.monotonic()
         classic = False
@@ -931,6 +934,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 else:
                     payload = normalize(parsed, path, qwen4=qwen4, context_length=self.server.context_length)
                     if qwen4 and path in GENERATIONS:
+                        if payload.get("stream") is None:
+                            payload["stream"] = False
+                        if not isinstance(payload["stream"], bool):
+                            raise RequestError(400, "stream must be boolean.")
                         for option in ("n", "best_of"):
                             value = payload.pop(option, None)
                             if value is not None and (type(value) is not int or value != 1):
@@ -973,7 +980,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             sock.settimeout(timeout)
             if guarded and not payload.get("stream"):
                 buffered_stop = threading.Event()
-                threading.Thread(target=self.watch_buffered, args=(buffered_stop, sock, start, timed_out), daemon=True).start()
+                worker = threading.Thread(target=self.watch_buffered,
+                                          args=(buffered_stop, sock, start, timed_out), daemon=True)
+                worker.start()
+                buffered_worker = worker
             conn.request(self.command, upstream_path, body, headers)
             try:
                 upstream = conn.getresponse()
@@ -1047,8 +1057,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not started:
                 self.send_error_json(502, "The model server is unavailable.")
         finally:
-            if buffered_stop is not None:
+            if buffered_worker is not None:
                 buffered_stop.set()
+                buffered_worker.join()
             if conn is not None:
                 conn.close()
             if reserved:

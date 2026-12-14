@@ -293,6 +293,57 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(sent["max_tokens"], 998)
         self.assertNotIn("thinking_token_budget", sent)
 
+    def test_all_qwen_routes_require_boolean_stream(self):
+        with self.backend("qwen4", 393216) as (port, calls):
+            for model in (bridge.QWEN4, bridge.CANONICAL, bridge.QUALITY_MODEL,
+                          bridge.EXPERIMENT_MODEL, None):
+                for stream in ("false", "off", 0, [], "true"):
+                    body = {"input": "example", "stream": stream}
+                    if model:
+                        body["model"] = model
+                    self.request(port, bridge.RESPONSES, "POST", body, expected=400)
+            self.assertEqual(calls, [])
+            self.request(port, bridge.RESPONSES, "POST", {
+                "model": bridge.QWEN4, "input": "test", "stream": None})
+            self.assertIs(calls[-1][1]["stream"], False)
+
+    def test_buffered_counter_cannot_shorten_first_token_deadline(self):
+        import socket
+        from unittest.mock import Mock, patch
+        def exercise(times, counts, stop_on_read=False):
+            owner = Mock()
+            stop = Mock()
+            stop.wait.side_effect = [False] * len(times) + [True]
+            stop.is_set.return_value = False
+            def metrics(_):
+                n = next(samples)
+                if stop_on_read:
+                    stop.is_set.return_value = True
+                if n is None:
+                    return ""
+                return (f'vllm:generation_tokens_total{{engine="0"}} {n}\n'
+                        'vllm:num_requests_running{engine="0"} 1\n')
+            samples = iter(counts)
+            owner.read_metadata.side_effect = metrics
+            upstream = Mock()
+            expired = threading.Event()
+            client, other = socket.socketpair()
+            with client, other, patch.object(bridge.time, "monotonic", side_effect=times):
+                owner.connection = client
+                with patch.object(bridge.select, "poll") as poll:
+                    poll.return_value.poll.return_value = []
+                    bridge.BridgeHandler.watch_buffered(owner, stop, upstream, 0, expired)
+            self.assertEqual(expired.is_set(), upstream.shutdown.called)
+            return expired.is_set()
+
+        # A short concurrent request can finish between the first two polls.
+        self.assertFalse(exercise([15, 30, 450], [0, 10, 10]))
+        self.assertTrue(exercise([15, 30, 3600], [0, 10, 10]))
+        self.assertFalse(exercise([15, 3520, 3600], [0, 10, 10]))
+        self.assertTrue(exercise([15, 3500, 3600], [42, None, 42]))
+        self.assertTrue(exercise([15, 172800], [1, 2]))
+        self.assertFalse(exercise([3600], [42], stop_on_read=True))
+
     def test_metadata_does_not_interrupt_stream_or_count_as_progress(self):
         for data in (b"", b"{}", b"[]", b"error", b'{"type":null,"choices":null}', b'{"choices":[null]}'):
             self.assertFalse(bridge.progress_event(data))
