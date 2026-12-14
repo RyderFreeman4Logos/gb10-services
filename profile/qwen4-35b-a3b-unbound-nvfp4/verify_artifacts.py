@@ -116,7 +116,7 @@ def verify_model(root, files):
     config = json.loads((root / "config.json").read_bytes())
     require(
         config["architectures"] == ["Qwen4MoeForConditionalGeneration"]
-        and config["text_config"]["max_position_embeddings"] >= 327680
+        and config["text_config"]["max_position_embeddings"] >= 1048576
         and config["quantization_config"]["quant_algo"] == "MIXED_PRECISION",
         "config",
     )

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import tomllib
 import unittest
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -199,7 +200,8 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(configured=configured), self.backend("qwen4", configured) as (port, calls):
                 _, raw = self.request(port, "/v1/models")
                 cards = json.loads(raw)["data"]
-                self.assertEqual(len(cards), len(bridge.MODELS) + 8)
+                self.assertEqual(len(cards), 39)
+                self.assertIn(bridge.EXPERIMENT_MODEL, {c["id"] for c in cards})
                 self.assertEqual({c["id"] for c in cards}, set(bridge.QWEN4_MODELS))
                 self.assertTrue(set(bridge.MODELS).issubset(bridge.QWEN4_MODELS))
                 expected = min(configured, 393216)
@@ -219,18 +221,18 @@ class BridgeTest(unittest.TestCase):
                 self.request(port, "/health_generate")
                 self.assertEqual([p for p, _ in calls], ["/v1/models"] * 3 + ["/health"])
 
-    def test_qwen4_legacy_medium_matches_max_through_guard(self):
+    def test_qwen4_native_max_compatibility(self):
         with self.backend("qwen4") as (port, calls):
             for path, field in ((bridge.CHAT, "max_tokens"), (bridge.RESPONSES, "max_output_tokens")):
                 payloads = []
-                for model in (bridge.QWEN4 + "-max", bridge.CANONICAL + "-max", bridge.LEGACY + "-medium"):
+                for model in (bridge.QWEN4 + "-max", bridge.CANONICAL + "-max"):
                     self.request(port, path, "POST", {
                         "model": model,
                         "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
                         "thinking_token_budget": 0, "max_completion_tokens": 99000,
                     })
                     payloads.append(calls[-1][1])
-                self.assertEqual(payloads, [payloads[0]] * 3)
+                self.assertEqual(payloads, [payloads[0]] * 2)
                 sent = payloads[0]
                 self.assertEqual(sent["model"], bridge.QWEN4)
                 self.assertEqual(sent["thinking_token_budget"], 32768)
@@ -238,6 +240,218 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": True, "reasoning_effort": "xhigh"})
                 self.assertNotIn("max_completion_tokens", sent)
                 self.assertNotIn("reasoning_effort", sent)
+
+    def test_shared_pool_rejects_unaccounted_legacy_batches(self):
+        with self.backend("qwen4", 393216) as (port, calls):
+            for payload in ({"prompt": ["one", "two"]}, {"prompt": [[1], [2]]},
+                            {"prompt": "a", "best_of": 2}, {"prompt": "a", "n": 2},
+                            {"prompt": "a", "use_beam_search": True}):
+                self.request(port, "/v1/completions", "POST", dict(payload, model=bridge.CANONICAL), expected=400)
+            self.request(port, bridge.RESPONSES, "POST", {
+                "model": bridge.QWEN4, "input": "text", "previous_response_id": "old"}, expected=400)
+            self.assertEqual(calls, [])
+            self.request(port, bridge.RESPONSES, "POST", {
+                "model": bridge.QWEN4, "input": "text", "store": True, "n": None})
+            self.assertFalse(calls[-1][1]["store"])
+
+    def test_response_parts_are_counted_and_forwarded_together(self):
+        incoming = {"model": bridge.QUALITY_MODEL, "input": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": x} for x in "ab"]},
+            {"role": "assistant", "content": [{"type": "output_text", "text": x} for x in "cd"]},
+            {"role": "user", "content": [{"type": "input_text", "text": x} for x in "ef"]},
+        ]}
+        counted = []
+        sent, _, _ = bridge.quality_request(
+            incoming, bridge.RESPONSES, 1048576, lambda x: counted.append(x) or 32)
+        self.assertEqual(sent["input"][0]["summary"][0]["text"], "a\nb")
+        self.assertEqual(sent["input"][1]["content"][0]["text"], "c\nd")
+        self.assertEqual(counted[0]["messages"][0]["reasoning"], "a\nb")
+        self.assertEqual(counted[0]["messages"][0]["content"], "c\nd")
+        self.assertEqual(len(counted[0]["messages"][1]["content"]), 2)
+        for fields in ({"tools": True}, {"input": [{"role": "user", "content": [{"type": "input_file"}]}]}):
+            with self.assertRaises(bridge.RequestError):
+                bridge.quality_request({**incoming, **fields}, bridge.RESPONSES, 1048576, lambda _: 32)
+
+    def test_sdk_nulls_and_untouched_raw_prompt(self):
+        query = {"model": bridge.EXPERIMENT_MODEL, "messages": [{"role": "user", "content": "x"}],
+                 "extra_body": {"temperature": 0.2, "chat_template_kwargs": {"reasoning_effort": " Low "}},
+                 "temperature": None, "chat_template_kwargs": None, "enable_thinking": None, "stream": None}
+        sent, _, _ = bridge.quality_request(query, bridge.CHAT, 1048576, lambda _: 20)
+        self.assertEqual(sent["temperature"], 0.2)
+        self.assertEqual(sent["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertFalse(sent["stream"])
+        for level in ("", False, 0):
+            with self.assertRaises(bridge.RequestError):
+                bridge.quality_request(dict(query, reasoning_effort=level), bridge.CHAT, 1048576, lambda _: 20)
+        for prompt in ([-1], [248320], ["s", "t"]):
+            with self.assertRaises(bridge.RequestError):
+                bridge.quality_request(dict(query, prompt=prompt), "/v1/completions", 1048576, lambda _: 1)
+        counted = []
+        sent, _, _ = bridge.quality_request(
+            dict(query, prompt=[5, 4]), "/v1/completions", 1000, lambda x: counted.append(x) or 2)
+        self.assertEqual(len(counted), 1)
+        self.assertEqual(sent["max_tokens"], 998)
+        self.assertNotIn("thinking_token_budget", sent)
+
+    def test_metadata_does_not_interrupt_stream_or_count_as_progress(self):
+        for data in (b"", b"{}", b"[]", b"error", b'{"type":null,"choices":null}', b'{"choices":[null]}'):
+            self.assertFalse(bridge.progress_event(data))
+            self.assertEqual(bridge.classic_bytes(data), data)
+
+    def test_guard_and_bridge_production_contract(self):
+        profile = BRIDGE.parents[2] / "qwen4-35b-a3b-unbound-nvfp4"
+        config = tomllib.loads((profile / "llm-guard-proxy/config.toml").read_text())
+        reserved = set(config["upstream"]["reserved_ingress_model_ids"])
+        names = config["retry"]["bridge_parameter_models"]
+        self.assertEqual(len(names), 19)
+        self.assertEqual(set(names), (bridge.QUALITY_NAMES | {bridge.EXPERIMENT_MODEL}) - reserved)
+        self.assertFalse(config.get("forced_model_alias_profiles"))
+        self.assertTrue(config["guardian"]["enabled"])
+        self.assertTrue(config["shielding"]["enabled"])
+        self.assertTrue(config["upstream"]["stall"]["enabled"])
+        self.assertFalse(config["evidence"]["shadow"]["paired_comparison"]["enabled"])
+        self.assertEqual(config["retry"]["bridge_request_deadline_ms"], bridge.TOTAL_SECONDS * 1000)
+        self.assertEqual(config["retry"]["bridge_first_chunk_timeout_ms"], 3600000)
+        self.assertLessEqual(config["server"]["bridge_max_request_body_bytes"], bridge.BODY_LIMIT)
+
+    def test_forced_profile_survives_conflicting_api_options(self):
+        conflicts = {
+            "extra_body": {"temperature": 0, "reasoning_effort": "off"},
+            "sampling_params": {"seed": 5}, "seed": 6, "temperature": 2,
+            "thinking_token_budget": 0, "thinking_budget": -1, "enable_thinking": False,
+            "thinking": {"type": "disabled"}, "reasoning": {"effort": "none"},
+            "chat_template_kwargs": {"preserve_thinking": False, "enable_thinking": False},
+            "custom_params": {"inkling_thinking_budget": 1}, "max_output_tokens": 1,
+            "max_completion_tokens": 1, "max_tokens": 1, "min_tokens": 1000,
+            "stop": ["5"], "ignore_eos": True, "stop_token_ids": [1],
+            "truncate_prompt_tokens": 1, "n": 8, "priority": -100,
+        }
+        messages = [{"role": "user", "content": "5?"}]
+        for alias in bridge.QUALITY_NAMES:
+            for path, fields in ((bridge.CHAT, {"messages": messages}),
+                                 (bridge.RESPONSES, {"input": "5?"}),
+                                 ("/v1/completions", {"prompt": "5?"})):
+                body = dict(fields, model=alias)
+                baseline = bridge.quality_request(body, path, 1048576, lambda _: 64)
+                sent, target, claimed = bridge.quality_request(
+                    {**body, **conflicts}, path, 1048576, lambda _: 64)
+                self.assertEqual((sent, target, claimed), baseline)
+                self.assertEqual(sent["model"], bridge.QWEN4)
+                for name, expected in bridge.QUALITY_SAMPLING.items():
+                    self.assertEqual(sent[name], expected)
+                self.assertEqual(sent["thinking_token_budget"], 262144)
+                self.assertEqual(sent["chat_template_kwargs"], {
+                    "enable_thinking": True, "preserve_thinking": True, "reasoning_effort": "xhigh"})
+                self.assertEqual(sent["max_output_tokens" if path == bridge.RESPONSES else "max_tokens"], 393216)
+                self.assertEqual(claimed, 393216 + 64)
+                self.assertNotIn("min_tokens", sent)
+                self.assertNotIn("seed", sent)
+
+    def test_quality_http_routes_use_tokenizer_for_budget(self):
+        with self.backend("qwen4", 393216) as (port, calls):
+            self.request(port, bridge.CHAT, "POST", {
+                "model": bridge.LEGACY + "-medium", "stream": True,
+                "messages": [{"role": "assistant", "content": "test", "reasoning_content": "old"},
+                             {"role": "user", "content": "x"}], "max_tokens": 1})
+            self.assertEqual([r[0] for r in calls], ["/tokenize", bridge.CHAT])
+            counted, generated = (r[1] for r in calls)
+            self.assertEqual(counted["messages"][0]["reasoning"], "old")
+            self.assertEqual(counted["messages"], generated["messages"])
+            self.assertEqual(generated["max_tokens"], 393215)
+            self.assertEqual(generated["stream_interval"], 8)
+            _, data = self.request(port, "/v1/completions", "POST",
+                                   {"model": bridge.QUALITY_MODEL, "prompt": "x"})
+            self.assertEqual(json.loads(data)["choices"][0]["text"], "answer")
+            self.request(port, bridge.RESPONSES, "POST", {"model": bridge.EXPERIMENT_MODEL,
+                "reasoning": {"effort": "none"}, "input": "hi", "temperature": 0.1, "seed": 17,
+                "max_output_tokens": 40, "n": 8, "priority": -1})
+            sent = calls[-1][1]
+            self.assertEqual(sent["max_output_tokens"], 40)
+            self.assertEqual(sent["temperature"], 0.1)
+            self.assertEqual(sent["seed"], 17)
+            self.assertNotIn("n", sent)
+            self.assertNotIn("priority", sent)
+            self.assertNotIn("thinking_token_budget", sent)
+            self.assertFalse(sent["chat_template_kwargs"]["enable_thinking"])
+
+    def test_raw_controls_and_tight_context(self):
+        query = {"model": bridge.EXPERIMENT_MODEL, "messages": [{"role": "user", "content": "count"}],
+                     "extra_body": {"sampling_params": {"temperature": 0.25, "top_k": 3},
+                                 "chat_template_kwargs": {"preserve_thinking": False}},
+                     "thinking": {"budget_tokens": 131072}, "max_completion_tokens": 220000}
+        sent, _, claimed = bridge.quality_request(query, bridge.CHAT, 524288, lambda _: 280000)
+        self.assertEqual(claimed, 500000)
+        self.assertEqual(sent["temperature"], 0.25)
+        self.assertEqual(sent["top_k"], 3)
+        self.assertEqual(sent["thinking_token_budget"], 131072)
+        self.assertFalse(sent["chat_template_kwargs"]["preserve_thinking"])
+        for model in (bridge.QUALITY_MODEL, bridge.EXPERIMENT_MODEL):
+            sent, _, claimed = bridge.quality_request(dict(query, model=model), bridge.CHAT, 524288, lambda _: 521288)
+            self.assertEqual(claimed, 524288)
+            self.assertEqual(sent["thinking_token_budget"], 2000)
+            self.assertEqual(sent["max_tokens"], 3000)
+            with self.assertRaises(bridge.RequestError):
+                bridge.quality_request(dict(query, model=model), bridge.CHAT, 1000, lambda _: 1000)
+        for bad in ({"thinking_token_budget": -1}, {"max_tokens": True}, {"background": True},
+                    {"chat_template_kwargs": "invalid"}):
+            with self.assertRaises(bridge.RequestError):
+                bridge.quality_request({**query, **bad}, bridge.CHAT, 524288, lambda _: 20)
+
+    def test_responses_renderer_matches_function_history(self):
+        messages = bridge.response_messages({"instructions": "sys", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            {"type": "reasoning", "summary": [{"text": "step"}]},
+            {"type": "function_call", "name": "fn", "arguments": "{}", "call_id": "123"},
+            {"type": "function_call_output", "output": "ok", "call_id": "123"},
+        ]})
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "tool"])
+        self.assertEqual(messages[1]["content"][0]["type"], "text")
+        self.assertEqual(messages[2]["reasoning"], "step")
+        self.assertEqual(messages[2]["tool_calls"][0]["function"]["name"], "fn")
+        self.assertEqual(messages[3]["tool_call_id"], "123")
+
+    def test_global_admission_releases_and_rejects_pressure(self):
+        pool = bridge.Reservations(bridge.POOL_BUDGET)
+        first = pool.acquire(1048576)
+        with self.assertRaises(bridge.RequestError) as error:
+            pool.acquire(1048576)
+        self.assertEqual(error.exception.status, 429)
+        second = pool.acquire(524288)
+        pool.release(first)
+        pool.release(second)
+        self.assertEqual(pool.available, bridge.POOL_BUDGET)
+        weights = [pool.acquire(1024) for _ in range(8)]
+        with self.assertRaises(bridge.RequestError):
+            pool.acquire(1)
+        for weight in weights:
+            pool.release(weight)
+        self.assertEqual(pool.slots, 8)
+
+    def test_activity_resets_stall_timer_but_heartbeats_do_not(self):
+        import socket
+        import time
+        for active in (False, True):
+            reader, writer = socket.socketpair()
+            with reader, writer, reader.makefile("rb") as source:
+                sink = io.BytesIO()
+                def send(writer=writer, active=active):
+                    try:
+                        for _ in range(12):
+                            writer.sendall(b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+                                           if active else b': upstream ping\n\n')
+                            time.sleep(0.03)
+                        writer.sendall(b"data: [DONE]\n\n")
+                    except OSError:
+                        pass
+                    finally:
+                        writer.close()
+                sender = threading.Thread(target=send)
+                sender.start()
+                bridge.monitored_events(source, sink, reader, time.monotonic(), True, False,
+                                        heartbeat=0.012, first=0.16, idle=0.12, total=3)
+                sender.join()
+                self.assertEqual(b"[DONE]" in sink.getvalue(), active)
+                self.assertIn(b": keep-alive", sink.getvalue())
 
     def test_qwen4_efforts_and_bounded_outputs(self):
         for alias, native, expected in (

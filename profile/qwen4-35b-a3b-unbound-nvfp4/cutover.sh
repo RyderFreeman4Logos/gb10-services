@@ -185,7 +185,7 @@ drain old
 neighbors >"$run/neighbors.drained"
 cmp "$run/neighbors.before" "$run/neighbors.drained"
 life stop
-kv=$((16 * 1024 * 1024 * 1024))
+kv=$((32 * 1024 * 1024 * 1024))
 stage=short
 for pass in 1 2 3 4; do
     attempt="$run/probe-$pass"

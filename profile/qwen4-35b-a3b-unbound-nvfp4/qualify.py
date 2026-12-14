@@ -16,7 +16,7 @@ MODEL = "nokeepai/Qwen4-35B-A3B-Unbound"
 ENGINE = "http://127.0.0.1:30001"
 GUARD = "http://100.105.4.92:18009"
 BRIDGE = "http://100.105.4.92:18010"
-CONTEXT = 327680
+CONTEXT = 1048576
 GIB_KIB = 1024**2
 
 

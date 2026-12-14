@@ -4,7 +4,11 @@
 import argparse
 import json
 import os
+import select
+import socket
 import stat
+import threading
+import time
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
@@ -68,6 +72,288 @@ class RequestError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+
+QUALITY_MODEL = "qwen-27b-latest"
+EXPERIMENT_MODEL = QUALITY_MODEL + "-raw"
+QUALITY_NAMES = {QUALITY_MODEL} | {
+    stem + suffix
+    for stem in (LEGACY, "abliterated-qwen-27b-latest")
+    for suffix in ("", "-nvfp4", *("-" + level for level in EFFORTS))
+}
+for alias in sorted(QUALITY_NAMES | {EXPERIMENT_MODEL}):
+    QWEN4_MODELS.setdefault(alias, None)
+QUALITY_SAMPLING = {
+    "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0,
+}
+OUTPUT_CEILING = 393_216
+THINK_CEILING = 262_144
+TOTAL_SECONDS = 48 * 3600
+# One pool for every alias, including pre-existing Inkling names. Leave room
+# for block rounding, scheduler and state checkpoints on the pinned engine.
+POOL_BUDGET = 1_966_080
+BLOCK = 1088
+CHAT_FIELDS = {"messages", "tools", "tool_choice", "parallel_tool_calls", "response_format"}
+RESPONSE_FIELDS = {"input", "instructions", "tools", "tool_choice", "parallel_tool_calls",
+                   "text", "include", "metadata", "user"}
+RAW_SAMPLING = set(QUALITY_SAMPLING) | {"seed", "stop", "stop_token_ids", "logit_bias"}
+
+
+class Reservations:
+    """Admission uses the worst case even when vLLM can reuse cached blocks."""
+
+    def __init__(self, capacity):
+        self.lock = threading.Lock()
+        self.available = capacity
+        self.slots = 8
+
+    def acquire(self, tokens):
+        positive_limit(tokens, "reservation")
+        weight = ((tokens + BLOCK - 1) // BLOCK + 2) * BLOCK
+        with self.lock:
+            if not self.slots or weight > self.available:
+                raise RequestError(429, "The shared text KV pool is busy.")
+            self.available -= weight
+            self.slots -= 1
+        return weight
+
+    def release(self, weight):
+        with self.lock:
+            self.available += weight
+            self.slots += 1
+
+
+def mapping(obj):
+    if obj is None:
+        return {}
+    if not isinstance(obj, dict):
+        raise RequestError(400, "Expected a JSON object for request options.")
+    return obj
+
+
+def options_without_nulls(value):
+    return {key: val for key, val in mapping(value).items() if val is not None}
+
+
+def single_prompt(value):
+    return isinstance(value, str) or (isinstance(value, list) and bool(value)
+                                      and all(type(i) is int and 0 <= i < 248_320 for i in value))
+
+
+def text_parts(content):
+    for part in content:
+        item = mapping(part)
+        if item.get("type") not in ("text", "input_text", "output_text", "reasoning_text", "summary_text"):
+            raise RequestError(400, "Only text parts are supported.")
+        if not isinstance(item.get("text"), str):
+            raise RequestError(400, "Invalid text part.")
+        yield item["text"]
+
+
+def stateless_input(items):
+    """vLLM renders only the first assistant/reasoning part. Join before both calls."""
+    if not isinstance(items, list):
+        return items
+    output = []
+    for obj in items:
+        item = dict(mapping(obj))
+        if item.get("role") == "assistant" or item.get("type") == "reasoning":
+            for field in ("content", "summary"):
+                parts = item.get(field)
+                if isinstance(parts, list) and parts:
+                    joined = "\n".join(text_parts(parts))
+                    item[field] = [{**parts[0], "text": joined}]
+        output.append(item)
+    return output
+
+
+def chat_history(messages):
+    if not isinstance(messages, list) or not messages:
+        raise RequestError(400, "Expected non-empty messages.")
+    history = []
+    for entry in messages:
+        msg = dict(mapping(entry))
+        if msg.get("role") == "assistant" and "reasoning_content" in msg:
+            legacy = msg.pop("reasoning_content")
+            if msg.get("reasoning") is None:
+                msg["reasoning"] = legacy
+        history.append(msg)
+    return history
+
+
+def response_messages(body):
+    """Mirror the pinned Responses renderer for stateless text and function calls."""
+    items = body.get("input")
+    if isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    if not isinstance(items, list):
+        raise RequestError(400, "Expected text or a list of response inputs.")
+    result = []
+    if body.get("instructions"):
+        result.append({"role": "system", "content": body["instructions"]})
+    for entry in items:
+        item = mapping(entry)
+        kind = item.get("type", "message")
+        previous = result[-1] if result and result[-1].get("role") == "assistant" else None
+        if kind == "function_call":
+            name = item.get("name")
+            if item.get("namespace"):
+                name = f"{item['namespace']}__{name}"
+            if previous is None:
+                previous = {"role": "assistant"}
+                result.append(previous)
+            previous.setdefault("tool_calls", []).append({
+                "type": "function", "id": item.get("call_id"),
+                "function": {"name": name, "arguments": item.get("arguments")},
+            })
+            continue
+        content = item.get("content")
+        if kind == "function_call_output":
+            content = item.get("output")
+            msg = {"role": "tool", "tool_call_id": item.get("call_id")}
+        elif kind == "reasoning" or (kind == "message" and item.get("role") == "assistant"):
+            key = "reasoning" if kind == "reasoning" else "content"
+            if kind == "reasoning" and not content:
+                content = item.get("summary")
+            if isinstance(content, list):
+                content = mapping(content[0]).get("text", "") if content else ""
+            if previous is not None and previous.get(key) is None:
+                previous[key] = content or ""
+            else:
+                result.append({"role": "assistant", key: content or ""})
+            continue
+        elif kind == "message":
+            msg = {"role": item.get("role")}
+        else:
+            raise RequestError(400, "Unsupported Responses item for exact token counting.")
+        if isinstance(content, list):
+            content = [{"type": "text", "text": text} for text in text_parts(content)]
+        result.append({**msg, "content": content})
+    return chat_history(result)
+
+
+def token_request(payload, path):
+    if path == "/v1/completions":
+        return {"model": QWEN4, "prompt": payload["prompt"]}
+    data = {k: payload[k] for k in ("model", "messages", "tools", "chat_template_kwargs",
+                                    "response_format") if k in payload}
+    if path == RESPONSES:
+        data["messages"] = response_messages(payload)
+        if data.get("tools") is not None and not isinstance(data["tools"], list):
+            raise RequestError(400, "tools must be a list.")
+        if data.get("tools"):
+            tools = []
+            for tool in data["tools"]:
+                fields = dict(mapping(tool))
+                if fields.pop("type", None) != "function":
+                    raise RequestError(400, "Only function tools are supported on this text route.")
+                tools.append({"type": "function", "function": fields})
+            data["tools"] = tools
+    return data
+
+
+def positive_limit(value, label, minimum=1):
+    if type(value) is not int or value < minimum:
+        raise RequestError(400, f"Invalid {label}.")
+    return value
+
+
+def quality_request(body, path, context_length, count):
+    """Construct an engine request. Never merge untrusted controls after this step."""
+    raw = body["model"] == EXPERIMENT_MODEL
+    options = {}
+    if raw:
+        extra = options_without_nulls(body.get("extra_body"))
+        for source in (extra.get("sampling_params"), extra, body.get("sampling_params"), body):
+            for key, value in options_without_nulls(source).items():
+                if key in ("chat_template_kwargs", "reasoning", "thinking"):
+                    value = {**options.get(key, {}), **options_without_nulls(value)}
+                options[key] = value
+    template = mapping(options.get("chat_template_kwargs"))
+    reasoning = mapping(options.get("reasoning"))
+    thinking = mapping(options.get("thinking"))
+    level = options.get("reasoning_effort", template.get(
+        "reasoning_effort", reasoning.get("effort", thinking.get("effort", "xhigh"))))
+    if not isinstance(level, str) or level.strip().lower() not in (*EFFORTS, "off"):
+        raise RequestError(400, "Unknown reasoning effort.")
+    level = level.strip().lower()
+    level = QWEN4_EFFORTS.get(level, ("off", 0))[0]
+    enabled = options.get("enable_thinking", template.get("enable_thinking", thinking.get("type") != "disabled"))
+    preserve = options.get("preserve_thinking", template.get("preserve_thinking", True))
+    if type(enabled) is not bool or type(preserve) is not bool:
+        raise RequestError(400, "Thinking switches must be boolean.")
+    caps = [v for v in (
+        options.get("thinking_token_budget"), options.get("thinking_budget"),
+        reasoning.get("budget_tokens"), thinking.get("budget_tokens"),
+        template.get("thinking_token_budget"), mapping(options.get("custom_params")).get("inkling_thinking_budget"),
+    ) if v is not None]
+    think = min([THINK_CEILING] + [positive_limit(v, "thinking budget", 0) for v in caps])
+    if not enabled or not think:
+        level = "off"
+    settings = {"reasoning_effort": level, "enable_thinking": level != "off", "preserve_thinking": preserve}
+    if path in TOKENIZATION:
+        data = {k: body[k] for k in ("prompt", "tokens", "return_token_strs", "tools", "response_format") if k in body}
+        if "messages" in body:
+            data.update(messages=chat_history(body["messages"]), chat_template_kwargs=settings)
+        return dict(data, model=QWEN4), path, 0
+    if body.get("stream") is None:
+        body = dict(body, stream=False)
+    if not isinstance(body.get("stream"), bool):
+        raise RequestError(400, "stream must be boolean.")
+    if body.get("background") or body.get("previous_response_id") or body.get("previous_input_messages"):
+        raise RequestError(400, "Send explicit history for this stateless endpoint.")
+    upstream_path = path
+    if path == "/v1/completions":
+        prompt = body.get("prompt")
+        if not raw:
+            if not isinstance(prompt, str):
+                raise RequestError(400, "Use one text prompt on the reasoning endpoint.")
+            body = dict(body, messages=[{"role": "user", "content": prompt}])
+            upstream_path = CHAT
+        elif not single_prompt(prompt):
+            raise RequestError(400, "Only one prompt per request is supported.")
+    fields = {CHAT: CHAT_FIELDS, RESPONSES: RESPONSE_FIELDS, "/v1/completions": {"prompt"}}[upstream_path]
+    data = {k: v for k, v in body.items() if k in fields or k == "stream"}
+    if upstream_path != RESPONSES and body.get("stream_options") is not None:
+        data["stream_options"] = body["stream_options"]
+    if upstream_path == RESPONSES:
+        data["input"] = stateless_input(data.get("input"))
+        data["store"] = False
+    elif data.get("stream"):
+        data["stream_interval"] = 8
+    data.update(model=QWEN4, **QUALITY_SAMPLING)
+    if raw:
+        data.update({k: options[k] for k in RAW_SAMPLING if options.get(k) is not None})
+    if upstream_path == CHAT:
+        data["messages"] = chat_history(data.get("messages"))
+    if upstream_path in (CHAT, RESPONSES):
+        data["chat_template_kwargs"] = settings
+    request = token_request(data, upstream_path)
+    if isinstance(request.get("prompt"), list):
+        count({"model": QWEN4, "prompt": " "})  # check the live context before accepting IDs
+        size = len(request["prompt"])
+    else:
+        size = count(request)
+    available = context_length - positive_limit(size, "prompt length", 0)
+    limits = [positive_limit(options[k], k) for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+              if options.get(k) is not None]
+    total = min([available, OUTPUT_CEILING, *limits])
+    if total < (1 if raw else 256):
+        raise RequestError(400, "Insufficient answer space. Compact the conversation first.")
+    # One delimiter token must fit between reasoning and the visible answer.
+    budget = min(think, max(0, min(total * 2 // 3, total - 2)))
+    if budget and level != "off" and (upstream_path != "/v1/completions" or caps):
+        data["thinking_token_budget"] = budget
+    elif "chat_template_kwargs" in data and level != "off":
+        settings.update(enable_thinking=False, reasoning_effort="off")
+        size = positive_limit(count(token_request(data, upstream_path)), "prompt length", 0)
+        total = min(total, context_length - size)
+        if total < 1:
+            raise RequestError(400, "Insufficient space for an answer.")
+    data["max_output_tokens" if upstream_path == RESPONSES else "max_tokens"] = total
+    return data, upstream_path, size + total
 
 
 def normalize(body, path, *, qwen4=False, context_length=QWEN4_CONTEXT):
@@ -259,6 +545,110 @@ def relay_qwen4_events(upstream, downstream):
         downstream.write(line)
 
 
+
+def classic_bytes(data):
+    """Keep the legacy text completion wire format for templated prompts."""
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return data
+    if not isinstance(obj, dict) or not isinstance(obj.get("choices"), list):
+        return data
+    obj["object"] = "text_completion"
+    for choice in obj["choices"]:
+        if not isinstance(choice, dict):
+            return data
+        message = choice.pop("delta", None) or choice.pop("message", None) or {}
+        if not isinstance(message, dict):
+            return data
+        choice["text"] = message.get("content") or ""
+        if message.get("reasoning_content"):
+            choice["reasoning_content"] = message["reasoning_content"]
+        choice.setdefault("logprobs", None)
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def progress_event(data):
+    if data.strip() == b"[DONE]":
+        return True
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if str(obj.get("type")).endswith(".delta") and obj.get("delta"):
+        return True
+    if not isinstance(obj.get("choices"), list):
+        return False
+    for choice in obj["choices"]:
+        if isinstance(choice, dict):
+            part = choice.get("delta")
+            if choice.get("text") or (isinstance(part, dict) and any(
+                    part.get(k) for k in ("content", "reasoning", "reasoning_content", "tool_calls"))):
+                return True
+    return False
+
+
+def monitored_events(upstream, downstream, sock, start, translate, classic,
+                     heartbeat=15, first=3600, idle=300, total=TOTAL_SECONDS):
+    """Comments keep transports alive. Only generated data resets the stall clock."""
+    stop = threading.Event()
+    lock = threading.Lock()
+    expires = start + first
+    last_write = start
+    def watch():
+        while not stop.wait(min(heartbeat, first, idle, total, 1)):
+            now = time.monotonic()
+            with lock:
+                if stop.is_set():
+                    break
+                expired = now >= min(expires, start + total)
+                try:
+                    if not expired and now - last_write >= heartbeat:
+                        downstream.write(b": keep-alive\n\n")
+                        mark_write()
+                except OSError:
+                    expired = True
+                if expired:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    break
+    def mark_write():
+        nonlocal last_write
+        last_write = time.monotonic()
+    worker = threading.Thread(target=watch, daemon=True)
+    worker.start()
+    buffered = bytearray()
+    try:
+        while line := upstream.readline(BODY_LIMIT + 1):
+            if len(line) + len(buffered) > BODY_LIMIT:
+                raise ValueError("Event exceeds the response limit.")
+            if line.startswith(b"data:"):
+                data = line[5:].rstrip(b"\r\n")
+                if progress_event(data):
+                    expires = time.monotonic() + idle
+                if translate:
+                    output = qwen4_chat_bytes(data)
+                    if classic:
+                        output = classic_bytes(output)
+                    if output != data:
+                        line = b"data: " + output + line[5 + len(data):]
+            buffered.extend(line)
+            if not line.strip():
+                with lock:
+                    downstream.write(bytes(buffered))
+                    mark_write()
+                buffered.clear()
+        if buffered:
+            raise ValueError("Truncated event.")
+    finally:
+        stop.set()
+        worker.join()
+
+
 def inkling_runtime_limits(metrics, nominal_context):
     """Context limits for the pinned unsharded GB10 Inkling scheduler."""
     values = {}
@@ -379,6 +769,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def send_error_json(self, status, message):
         error_type = "server_error" if status >= 500 else "invalid_request_error"
+        if status == 429:
+            error_type = "rate_limit_error"
         self.send_json(status, {"error": {"message": message, "type": error_type}})
 
     def do_GET(self):
@@ -387,7 +779,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_proxy()
 
-    def read_body(self):
+    def read_body(self, discard=False):
         if self.headers.get("Transfer-Encoding") is not None:
             raise RequestError(400, "Expected a request with Content-Length.")
         try:
@@ -398,6 +790,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Invalid Content-Length.")
         if length > BODY_LIMIT:
             raise RequestError(413, "Request body exceeds 32 MiB.")
+        if discard:
+            while length:
+                block = self.rfile.read(min(65536, length))
+                if not block:
+                    break
+                length -= len(block)
+            return None
         return self.rfile.read(length)
 
     def maintenance_reply(self, catalog, path, model_list):
@@ -417,10 +816,70 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "type": "rate_limit_error",
         }})
 
+    def count_tokens(self, request):
+        counter = HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=60)
+        try:
+            counter.request("POST", "/tokenize", json.dumps(request, ensure_ascii=False).encode(),
+                            {"Content-Type": "application/json"})
+            response = counter.getresponse()
+            if response.status != 200:
+                raise RequestError(400 if response.status < 500 else 503, "The engine could not tokenize this input.")
+            info = json.loads(response.read(BODY_LIMIT))
+            if type(info.get("max_model_len")) is not int or info["max_model_len"] < self.server.context_length:
+                raise RequestError(503, "Engine context changed. Retry after verification.")
+            size = info.get("count")
+            if type(size) is not int or size < 0:
+                raise RequestError(502, "Invalid engine token count.")
+            return size
+        finally:
+            counter.close()
+
+    def watch_buffered(self, stop, sock, start, timed_out):
+        """Bound silent native JSON calls without logging body data.
+
+        Guard already converts buffered chat to streaming. For other JSON APIs
+        vLLM provides no per-request deltas. Poll engine progress and retain the
+        absolute bound even if a different request is making progress.
+        """
+        previous = None
+        peer = select.poll()
+        peer.register(self.connection, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
+        limit = start + 3600
+        while not stop.wait(15):
+            now = time.monotonic()
+            try:
+                metrics = self.read_metadata("/metrics")
+                generated = sum(float(line.split()[-1]) for line in metrics.splitlines()
+                                if line.startswith("vllm:generation_tokens_total{"))
+                if previous is not None and generated > previous:
+                    running = sum(float(line.split()[-1]) for line in metrics.splitlines()
+                                  if line.startswith("vllm:num_requests_running{"))
+                    if running <= 1:
+                        limit = now + 300
+                    else:
+                        limit = max(limit, now + 300)
+                previous = generated
+            except (HTTPException, OSError, ValueError):
+                pass
+            if now >= min(start + TOTAL_SECONDS, limit) or peer.poll(0):
+                timed_out.set()
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+
     def handle_proxy(self):
         self.close_connection = True
         started = False
         conn = None
+        reserved = 0
+        buffered_stop = None
+        timed_out = threading.Event()
+        start = time.monotonic()
+        classic = False
+        profile = False
+        acquired = False
         try:
             path = urlsplit(self.path).path
             model_list = path == "/v1/models"
@@ -445,6 +904,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 raise RequestError(404, "Route not found.")
             # Drain valid uploads before replying so clients see the 429 rather
             # than a connection reset, including clients sending long histories.
+            if qwen4 and is_request:
+                acquired = self.server.ingress.acquire(blocking=False)
+                if not acquired:
+                    self.read_body(discard=True)
+                    raise RequestError(429, "Text ingress is busy.")
             raw = self.read_body() if is_request else None
             catalog = maintenance_catalog(self.server.maintenance_file, is_models)
             if catalog is not None:
@@ -456,13 +920,43 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     parsed = json.loads(raw)
                 except (ValueError, RecursionError) as exc:
                     raise RequestError(400, "Invalid JSON request.") from exc
-                payload = normalize(parsed, path, qwen4=qwen4, context_length=self.server.context_length)
+                model = parsed.get("model") if isinstance(parsed, dict) else None
+                profile = qwen4 and isinstance(model, str) and (model in QUALITY_NAMES or model == EXPERIMENT_MODEL)
+                if profile:
+                    payload, actual_path, tokens = quality_request(
+                        parsed, path, self.server.context_length, self.count_tokens)
+                    if tokens:
+                        reserved = self.server.reservations.acquire(tokens)
+                    classic = path != actual_path
+                else:
+                    payload = normalize(parsed, path, qwen4=qwen4, context_length=self.server.context_length)
+                    if qwen4 and path in GENERATIONS:
+                        for option in ("n", "best_of"):
+                            value = payload.pop(option, None)
+                            if value is not None and (type(value) is not int or value != 1):
+                                raise RequestError(400, "One generation per request is supported.")
+                        if payload.get("background") or payload.get("previous_response_id") or payload.get("previous_input_messages"):
+                            raise RequestError(400, "Only synchronous stateless requests are supported.")
+                        if path == RESPONSES:
+                            payload["store"] = False
+                        if path == "/v1/completions" and not single_prompt(payload.get("prompt")):
+                            raise RequestError(400, "One prompt per request is supported.")
+                        if payload.get("prompt_embeds") is not None or payload.get("use_beam_search"):
+                            raise RequestError(400, "Only text sampling is supported.")
+                        # Retain the original tier semantics, but share admission.
+                        if path == CHAT and payload.get("messages"):
+                            payload["messages"] = chat_history(payload["messages"])
+                            size = self.count_tokens(token_request(payload, path))
+                            tokens = size + payload["max_tokens"]
+                        else:
+                            tokens = self.server.context_length
+                        reserved = self.server.reservations.acquire(min(self.server.context_length, tokens))
                 if tensorfold:
                     payload = normalize_tensorfold(payload, path)
                 body = json.dumps(payload, ensure_ascii=False).encode()
                 headers["Content-Type"] = "application/json"
 
-            upstream_path = self.path
+            upstream_path = actual_path if profile else self.path
             if is_models or model_info:
                 upstream_path = "/v1/models"
             elif (tensorfold or qwen4) and path == "/health_generate":
@@ -471,9 +965,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 upstream_path = upstream_path.removeprefix("/v1")
             conn = HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=10)
             conn.connect()
-            conn.sock.settimeout(self.server.backend_timeout)
+            sock = conn.sock
+            timeout = self.server.backend_timeout
+            guarded = qwen4 and is_request and path in GENERATIONS
+            if guarded:
+                timeout = 3600 if payload.get("stream") else TOTAL_SECONDS
+            sock.settimeout(timeout)
+            if guarded and not payload.get("stream"):
+                buffered_stop = threading.Event()
+                threading.Thread(target=self.watch_buffered, args=(buffered_stop, sock, start, timed_out), daemon=True).start()
             conn.request(self.command, upstream_path, body, headers)
-            upstream = conn.getresponse()
+            try:
+                upstream = conn.getresponse()
+            except (OSError, HTTPException) as exc:
+                if timed_out.is_set():
+                    raise TimeoutError from exc
+                raise
             if is_models and upstream.status == 200:
                 data = self.model_metadata(upstream, path, model_list)
                 self.send_json(200, data)
@@ -493,13 +1000,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            translate = qwen4 and path == CHAT and upstream.status == 200 and not upstream.getheader("Content-Encoding")
+            translate = qwen4 and (path == CHAT or classic) and upstream.status == 200 and not upstream.getheader("Content-Encoding")
             events = upstream.getheader("Content-Type", "").split(";")[0].strip() == "text/event-stream"
             if translate and not events:
                 data = upstream.read(BODY_LIMIT + 1)
                 if len(data) > BODY_LIMIT:
                     raise RequestError(502, "The model response exceeds 32 MiB.")
                 data = qwen4_chat_bytes(data)
+                if classic:
+                    data = classic_bytes(data)
                 started = True
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -511,12 +1020,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             started = True
             self.send_response(upstream.status)
             for name in ("Content-Type", "Content-Length", "Content-Encoding", "Retry-After"):
-                if translate and name == "Content-Length":
+                if (translate or (guarded and events)) and name == "Content-Length":
                     continue
                 value = upstream.getheader(name)
                 if value is not None:
                     self.send_header(name, value)
             self.end_headers()
+            if guarded and events:
+                monitored_events(upstream, self.wfile, sock, start, translate, classic)
+                return
             if translate:
                 relay_qwen4_events(upstream, self.wfile)
                 return
@@ -535,8 +1047,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not started:
                 self.send_error_json(502, "The model server is unavailable.")
         finally:
+            if buffered_stop is not None:
+                buffered_stop.set()
             if conn is not None:
                 conn.close()
+            if reserved:
+                self.server.reservations.release(reserved)
+            if acquired:
+                self.server.ingress.release()
 
     def model_metadata(self, upstream, path, model_list):
         data = json.load(upstream)
@@ -586,6 +1104,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
                 context_length=QWEN4_CONTEXT, maintenance_file=None):
     server = ThreadingHTTPServer((host, port), BridgeHandler)
+    server.ingress = threading.BoundedSemaphore(10)
+    server.reservations = Reservations(POOL_BUDGET)
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds

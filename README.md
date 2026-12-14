@@ -1,5 +1,18 @@
 # GB10 AI Service Stack (DGX Spark OEM)
 
+## GB10 Qwen4 deployment
+
+For the Qwen4 seat follow the [profile](profile/qwen4-35b-a3b-unbound-nvfp4/README.md) and its Guard
+configuration. The AEON instructions below describe earlier deployments.
+Keep the Qwen4 tokenizer and the single 30001 engine behind the 18010 bridge.
+Verify all public aliases through Guard, including `qwen-27b-latest` and
+`qwen-27b-latest-raw`. Keep regular and experimental requests under one KV
+limit. Check live request drain, thermal telemetry, the text-only rollback
+pair and both pooling services before changing any unit. Verify with synthetic
+input only. Never run the TensorFold migration script against a live Qwen4
+seat.
+
+
 This repository contains the complete configuration, scripts, and systemd user services for deploying and maintaining the core AI inference service stack on a **DGX Spark** (or similar GB10-based OEM server). Its goal is to let an agent with GB10 operator access (`rootless-docker` plus `systemctl --user`) reproduce the same service layout used on the reference GB10 host.
 
 The stack consists of **5 main services** (3 model endpoints, 1 loop/shielding proxy wrapper, and 1 system monitor). Host memory protection is integrated into `llm-guard-proxy`.

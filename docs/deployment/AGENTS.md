@@ -1,5 +1,18 @@
 # AGENTS.md — Automated Playbook for gb10 Services
 
+## GB10 Qwen4 deployment
+
+For the Qwen4 seat follow the [profile](../../profile/qwen4-35b-a3b-unbound-nvfp4/README.md) and its Guard
+configuration. The AEON instructions below describe earlier deployments.
+Keep the Qwen4 tokenizer and the single 30001 engine behind the 18010 bridge.
+Verify all public aliases through Guard, including `qwen-27b-latest` and
+`qwen-27b-latest-raw`. Keep regular and experimental requests under one KV
+limit. Check live request drain, thermal telemetry, the text-only rollback
+pair and both pooling services before changing any unit. Verify with synthetic
+input only. Never run the TensorFold migration script against a live Qwen4
+seat.
+
+
 > This file contains actionable deployment instructions, runtime facts, and troubleshooting commands for AI agents operating on `gb10` machines.
 
 Goal: an agent with GB10 operator access (`rootless-docker` and `systemctl --user`) should be able to deploy the same service stack and runtime behavior as the reference host from the files in this repository.
