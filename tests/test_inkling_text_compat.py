@@ -1,15 +1,18 @@
+import concurrent.futures
 import importlib.util
 import io
 import json
 import os
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 BRIDGE = (
     Path(__file__).resolve().parents[1]
@@ -222,6 +225,182 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(calls[-1][1]["model"], bridge.AEON4)
         with self.backend("qwen4") as (port, _):
             self.request(port, bridge.CHAT, "POST", {"model": bridge.AEON4}, expected=404)
+
+    def test_aeon4_sixteen_sessions_preserve_generation_limits(self):
+        # Hold wave one inside a fake engine. Count actual HTTP requests, not
+        # just calls into the reservation arithmetic.
+        resume = threading.Event()
+        observed = []
+
+        class BatchBackend(Backend):
+            def do_POST(self):
+                if self.path == "/tokenize":
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    self.send(b'{"count":20480,"max_model_len":1048576}')
+                    return
+                observed.append(self.path)
+                resume.wait(10)
+                super().do_POST()
+
+        def client(i):
+            path, fields = (
+                (bridge.CHAT, {"messages": [{"role": "user", "content": "test"}]}),
+                (bridge.RESPONSES, {"input": "test"}),
+                ("/v1/completions", {"prompt": "test"}),
+            )[i % 3]
+            model = bridge.QUALITY_MODEL if i % 2 else bridge.EXPERIMENT_MODEL
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=12)
+            try:
+                conn.request("POST", path, json.dumps(dict(fields, model=model, max_tokens=393216)))
+                response = conn.getresponse()
+                response.read()
+                return response.status
+            finally:
+                conn.close()
+
+        with serve(ThreadingHTTPServer(("127.0.0.1", 0), BatchBackend)) as engine:
+            engine.socket.listen(32)
+            engine.model = bridge.AEON4
+            engine.calls = []
+            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", engine.server_port,
+                                        12, "aeon4", 1048576, None, 1653760)
+            self.assertGreaterEqual(server.request_queue_size, 18)
+            with serve(server), concurrent.futures.ThreadPoolExecutor(16) as pool:
+                jobs = [pool.submit(client, i) for i in range(16)]
+                try:
+                    end = time.monotonic() + 5
+                    while time.monotonic() < end:
+                        if (len(observed), len(server.ingress.waiters), len(server.reservations.waiters)) == (8, 6, 2):
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(len(observed), 8)
+                    self.assertEqual(len(server.ingress.waiters), 6)
+                    self.assertEqual(len(server.reservations.waiters), 2)
+                    self.assertEqual(server.reservations.available, 1653760 - 8 * 82 * 1088)
+                finally:
+                    resume.set()
+                self.assertEqual([job.result() for job in jobs], [200] * 16)
+            self.assertEqual(len(engine.calls), 16)
+            for path, data in engine.calls:
+                self.assertEqual(data["max_output_tokens" if path == bridge.RESPONSES else "max_tokens"], 393216)
+                if path != "/v1/completions":
+                    self.assertEqual(data["thinking_token_budget"], 262144)
+            self.assertEqual(server.reservations.available, 1653760)
+            self.assertEqual(server.ingress.available, 10)
+
+    def test_aeon4_large_waiter_fifo_cancel_and_timeout(self):
+        pool = bridge.Reservations(1653760, paged=True)
+        # A long ingress wait plus tokenization can already have consumed
+        # the shared deadline even if KV is free when tokenization finishes.
+        with self.assertRaises(bridge.CapacityError):
+            pool.acquire(1048576, 256, time.monotonic() - 1)
+        self.assertEqual((pool.available, pool.slots), (1653760, 8))
+        weight = pool.acquire(1048576, 256)
+        self.assertEqual(weight, 966 * 1088)
+        with self.assertRaises(bridge.CapacityError):
+            pool.acquire(1048576, 256, time.monotonic() + 0.01)
+        self.assertEqual(pool.waiters, [])
+        queued = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(1) as worker:
+            pending = worker.submit(pool.acquire, 1048576, 256, time.monotonic() + 3, queued.set)
+            try:
+                self.assertTrue(queued.wait(1))
+                # A later small job cannot bypass a waiting full window.
+                with self.assertRaises(bridge.CapacityError):
+                    pool.acquire(256, 128, time.monotonic() + 0.01)
+                self.assertFalse(pending.done())
+            finally:
+                pool.release(weight)
+            self.assertEqual(pending.result(), weight)
+        with self.assertRaises(bridge.ClientDisconnected):
+            pool.acquire(1048576, 256, time.monotonic() + 1, mock.Mock(side_effect=bridge.ClientDisconnected))
+        self.assertEqual(pool.waiters, [])
+        pool.release(weight)
+        self.assertEqual((pool.available, pool.slots), (1653760, 8))
+
+    def test_aeon4_header_checks_precede_ingress_and_idle_half_close_works(self):
+        import socket
+
+        with serve(ThreadingHTTPServer(("127.0.0.1", 0), Backend)) as engine:
+            engine.model = bridge.AEON4
+            engine.calls = []
+            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", engine.server_port,
+                                        2, "aeon4", 393216, None, 400000)
+            with serve(server):
+                with mock.patch.object(server.ingress, "take", side_effect=AssertionError) as take:
+                    for headers, expected in [({}, 411), ({"Content-Length": "-1"}, 400),
+                                              ({"Transfer-Encoding": "chunked"}, 400),
+                                              ({"Content-Length": str(bridge.BODY_LIMIT + 1)}, 413)]:
+                        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                        conn.putrequest("POST", bridge.CHAT)
+                        for k, v in headers.items():
+                            conn.putheader(k, v)
+                        conn.endheaders()
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, expected)
+                        response.read()
+                        conn.close()
+                    take.assert_not_called()
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                conn.request("POST", bridge.CHAT, json.dumps({
+                    "model": bridge.QUALITY_MODEL, "messages": [{"role": "user", "content": "x"}],
+                }))
+                conn.sock.shutdown(socket.SHUT_WR)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
+                conn.close()
+
+    def test_aeon4_disconnected_waiter_releases_without_reply(self):
+        with serve(ThreadingHTTPServer(("127.0.0.1", 0), Backend)) as engine:
+            engine.model = bridge.AEON4
+            engine.calls = []
+            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", engine.server_port,
+                                        2, "aeon4", 393216, None, 400000)
+            server.handle_error = mock.Mock()
+            weight = server.reservations.acquire(393216)
+            with serve(server):
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                conn.request("POST", bridge.CHAT, json.dumps({
+                    "model": bridge.QUALITY_MODEL, "messages": [{"role": "user", "content": "x"}],
+                }))
+                end = time.monotonic() + 2
+                while not server.reservations.waiters and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertEqual(len(server.reservations.waiters), 1)
+                conn.close()
+                while server.ingress.available != 10 and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertEqual(server.ingress.available, 10)
+                self.assertEqual(server.reservations.waiters, [])
+                server.reservations.release(weight)
+                self.assertEqual([path for path, _ in engine.calls], ["/tokenize"])
+            server.handle_error.assert_not_called()
+
+    def test_aeon4_pressure_timeout_and_maintenance_do_not_generate(self):
+        with tempfile.TemporaryDirectory() as root, serve(ThreadingHTTPServer(("127.0.0.1", 0), Backend)) as engine:
+            engine.model = bridge.AEON4
+            engine.calls = []
+            marker = Path(root) / "maintenance"
+            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", engine.server_port,
+                                        2, "aeon4", 393216, marker, 400000)
+            with serve(server), mock.patch.object(bridge, "ADMISSION_SECONDS", 0.1):
+                weight = server.reservations.acquire(393216)
+                try:
+                    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                    conn.request("POST", bridge.CHAT, json.dumps({
+                        "model": bridge.QUALITY_MODEL, "messages": [{"role": "user", "content": "x"}],
+                    }))
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 429)
+                    self.assertEqual(response.getheader("Retry-After"), "10")
+                    response.read()
+                    conn.close()
+                    marker.touch()
+                    self.request(server.server_port, bridge.CHAT, "POST", {"model": bridge.QUALITY_MODEL}, expected=429)
+                    self.assertEqual([path for path, _ in engine.calls], ["/tokenize"])
+                finally:
+                    server.reservations.release(weight)
 
     def test_aeon4_requires_bounded_pool(self):
         for budget in (None, -1, 1048576, bridge.POOL_BUDGET + 1):

@@ -93,7 +93,7 @@ def main():
                 "--require-model",
                 q.MODEL,
             )
-            check("admission_probe")
+            check("admission_probe", "--paged")
         finally:
             server.shutdown()
             worker.join()

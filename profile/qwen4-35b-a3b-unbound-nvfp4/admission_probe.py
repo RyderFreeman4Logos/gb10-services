@@ -1,5 +1,6 @@
 """Run synthetic capacity checks against a drained, local staging bridge."""
 
+import argparse
 import concurrent.futures
 import json
 import threading
@@ -12,7 +13,7 @@ import qualify as q
 ROUTE = "http://127.0.0.1:38010/v1/chat/completions"
 
 
-def pressure(repeat, cap):
+def pressure(repeat, cap, *, paged=False):
     start = threading.Barrier(8, timeout=15)
 
     def query(i):
@@ -71,13 +72,16 @@ def pressure(repeat, cap):
     print(json.dumps(summary), flush=True)
     if not successes or summary["stopped"] != len(successes):
         raise RuntimeError("Missing or truncated answer")
-    if cap == 64 and len(successes) != 8:
+    if (cap == 64 or paged) and len(successes) != 8:
         raise RuntimeError("Unexpected limit at normal load")
-    if cap == 393216 and not summary["limited"]:
+    if cap == 393216 and not paged and not summary["limited"]:
         raise RuntimeError("Overcommit test did not exercise pressure")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--paged", action="store_true")
+    args = parser.parse_args()
     pressure(4096, 64)
-    pressure(16384, 393216)
+    pressure(16384, 393216, paged=args.paged)
     print(json.dumps(q.neighbors()))

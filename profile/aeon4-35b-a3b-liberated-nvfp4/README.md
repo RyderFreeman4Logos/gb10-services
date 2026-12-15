@@ -25,9 +25,27 @@ An explicit KV allocation replaces a percentage-only allocation. Limit the
 trial to eight sequences and 4096 batched tokens. Require the 1,048,576
 window, BF16 KV and indexer, prefix caching, and a measured usable pool for
 one full window plus three blocks after holding back at least 10 percent.
-The advertised context is per request. Two simultaneous full windows are
-not promised. Return 429 on reservation pressure. A small file cache can make
-cold reads slow. The author's throughput measurements do not qualify this setup.
+The advertised context is per request. Two simultaneous full windows cannot
+fit. A small file cache can make cold reads slow. The author's throughput
+measurements do not qualify this setup.
+
+### Shared admission
+
+Guard queues additional clients. At the bridge all aliases share eight
+generation slots. Charge the measured input plus up to 65,536 output tokens
+at admission, round up to a KV block and add two safety blocks. This allows
+eight 128K inputs on the measured pool. Unknown legacy input sizes still
+cost one full window plus rounding and safety. vLLM allocates subsequent
+pages as needed and may preempt and recompute when several outputs grow.
+Do not change the output, thinking or per-request context limits to tune
+this initial allowance.
+
+Allow ten resident uploads and eight additional waiters before reading
+bodies. Each stage serves waiters in arrival order within a shared 180s
+bridge admission deadline. Disconnects and maintenance cancel waiting.
+Capacity timeout or queue overflow returns HTTP 429 with a 10-second retry
+hint. Maintenance keeps its 60-second cooldown. The separate Qwen4 fallback
+continues to charge the full output and reject overcommit immediately.
 
 The [existing Guard policy](../qwen4-35b-a3b-unbound-nvfp4/README.md)
 continues to apply. The canonical ID is
@@ -55,8 +73,9 @@ All three synthetic retrievals found their keys with 261,888, 524,032 and
 1,048,320 input tokens. Each reserved 256 output tokens. The short
 admission test completed eight concurrent requests at a 64-token output
 cap. With 16,425 input tokens each and a 393,216-token output cap, four
-completed and four received a capacity response. Eight slots share one
-pool. Always honor backoff when capacity is exhausted.
+completed and four received a capacity response under the original full
+output reservation rule. For a new AEON4 qualification, the paged admission
+probe requires all eight requests in each batch to complete.
 
 Use `qwen-27b-latest` through Guard for long requests. The 19 compatibility
 names share a 48-hour ceiling on the tested Guard configuration. A proxy

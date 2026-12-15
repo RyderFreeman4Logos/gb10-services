@@ -105,29 +105,80 @@ RESPONSE_FIELDS = {"input", "instructions", "tools", "tool_choice", "parallel_to
 RAW_SAMPLING = set(QUALITY_SAMPLING) | {"seed", "stop", "stop_token_ids", "logit_bias"}
 
 
-class Reservations:
-    """Admission uses the worst case even when vLLM can reuse cached blocks."""
+# AEON4 allocates KV pages as decoding advances. Reserve up to 64K
+# initial output tokens per prompt in addition to the block safety margin.
+DECODE_RESERVE = 65_536
+ADMISSION_SECONDS = 180
 
-    def __init__(self, capacity, block=BLOCK):
-        self.block = block
-        self.lock = threading.Lock()
-        self.available = capacity
-        self.slots = 8
 
-    def acquire(self, tokens):
-        positive_limit(tokens, "reservation")
-        weight = ((tokens + self.block - 1) // self.block + 2) * self.block
-        with self.lock:
-            if not self.slots or weight > self.available:
-                raise RequestError(429, "The shared text KV pool is busy.")
-            self.available -= weight
-            self.slots -= 1
-        return weight
+class ClientDisconnected(Exception):
+    """The downstream peer closed while waiting for admission."""
+
+
+class CapacityError(RequestError):
+    def __init__(self, message):
+        super().__init__(429, message)
+
+
+class AdmissionGate:
+    """FIFO with bounded waiters. Acquiring a slot and its weight is atomic."""
+
+    def __init__(self, capacity, slots, message, queue_limit):
+        self.capacity = self.available = capacity
+        self.slots = slots
+        self.message = message
+        self.queue_limit = queue_limit
+        self.waiters = []
+        self.changed = threading.Condition()
+
+    def take(self, weight, deadline, check):
+        with self.changed:
+            if self.queue_limit and deadline and time.monotonic() >= deadline:
+                raise CapacityError(self.message)
+            if not self.waiters and self.slots and weight <= self.available:
+                self.available -= weight
+                self.slots -= 1
+                return weight
+            if weight > self.capacity or len(self.waiters) >= self.queue_limit:
+                raise CapacityError(self.message)
+            ticket = object()
+            self.waiters.append(ticket)
+            try:
+                while True:
+                    check()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CapacityError(self.message)
+                    if self.waiters[0] is ticket and self.slots and weight <= self.available:
+                        self.available -= weight
+                        self.slots -= 1
+                        return weight
+                    self.changed.wait(min(remaining, 0.5))
+            finally:
+                self.waiters.remove(ticket)
+                self.changed.notify_all()
 
     def release(self, weight):
-        with self.lock:
+        with self.changed:
             self.available += weight
             self.slots += 1
+            self.changed.notify_all()
+
+
+class Reservations(AdmissionGate):
+    def __init__(self, capacity, block=BLOCK, *, paged=False):
+        super().__init__(capacity, 8, "The shared text KV pool is busy.", 10 if paged else 0)
+        self.block = block
+        self.paged = paged
+
+    def acquire(self, tokens, output=0, deadline=0, check=lambda: None):
+        positive_limit(tokens, "reservation")
+        if self.paged:
+            # Only subtract a normalized output limit paired with a measured
+            # prompt. Unknown legacy inputs keep their full-window charge.
+            tokens -= max(0, output - DECODE_RESERVE)
+        weight = ((tokens + self.block - 1) // self.block + 2) * self.block
+        return self.take(weight, deadline, check)
 
 
 def mapping(obj):
@@ -761,22 +812,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
         # Request paths and upstream exception text can contain user data.
         pass
 
-    def send_json(self, status, obj):
+    def send_json(self, status, obj, retry_after=60):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         if status == 429:
-            self.send_header("Retry-After", "60")
+            self.send_header("Retry-After", str(retry_after))
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
-    def send_error_json(self, status, message):
+    def send_error_json(self, status, message, retry_after=60):
         error_type = "server_error" if status >= 500 else "invalid_request_error"
         if status == 429:
             error_type = "rate_limit_error"
-        self.send_json(status, {"error": {"message": message, "type": error_type}})
+        self.send_json(status, {"error": {"message": message, "type": error_type}}, retry_after)
 
     def do_GET(self):
         self.handle_proxy()
@@ -784,7 +835,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_proxy()
 
-    def read_body(self, discard=False):
+    def body_length(self):
         if self.headers.get("Transfer-Encoding") is not None:
             raise RequestError(400, "Expected a request with Content-Length.")
         try:
@@ -795,6 +846,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Invalid Content-Length.")
         if length > BODY_LIMIT:
             raise RequestError(413, "Request body exceeds 32 MiB.")
+        return length
+
+    def read_body(self, length, discard=False):
         if discard:
             while length:
                 block = self.rfile.read(min(65536, length))
@@ -876,6 +930,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     pass
                 return
 
+    def check_waiter(self):
+        peer = select.poll()
+        peer.register(self.connection, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
+        if peer.poll(0):
+            raise ClientDisconnected
+        self.check_maintenance()
+
+    def check_maintenance(self):
+        if maintenance_catalog(self.server.maintenance_file, False) is not None:
+            raise RequestError(429, "Text generation is temporarily paused for maintenance.")
+
     def handle_proxy(self):
         self.close_connection = True
         started = False
@@ -912,12 +977,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 raise RequestError(404, "Route not found.")
             # Drain valid uploads before replying so clients see the 429 rather
             # than a connection reset, including clients sending long histories.
+            length = self.body_length() if is_request else 0
+            deadline = start + ADMISSION_SECONDS
             if qwen4 and is_request:
-                acquired = self.server.ingress.acquire(blocking=False)
-                if not acquired:
-                    self.read_body(discard=True)
-                    raise RequestError(429, "Text ingress is busy.")
-            raw = self.read_body() if is_request else None
+                try:
+                    acquired = self.server.ingress.take(1, deadline, self.check_waiter)
+                except RequestError:
+                    self.read_body(length, discard=True)
+                    raise
+            raw = self.read_body(length) if is_request else None
             catalog = maintenance_catalog(self.server.maintenance_file, is_models)
             if catalog is not None:
                 started = True
@@ -928,6 +996,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     parsed = json.loads(raw)
                 except (ValueError, RecursionError) as exc:
                     raise RequestError(400, "Invalid JSON request.") from exc
+                del raw
                 model = parsed.get("model") if isinstance(parsed, dict) else None
                 if self.server.engine_model == AEON4 and model == AEON4:
                     model = parsed["model"] = QUALITY_MODEL
@@ -936,7 +1005,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     payload, actual_path, tokens = quality_request(
                         parsed, path, self.server.context_length, self.count_tokens)
                     if tokens:
-                        reserved = self.server.reservations.acquire(tokens)
+                        limit = payload["max_output_tokens" if actual_path == RESPONSES else "max_tokens"]
+                        reserved = self.server.reservations.acquire(tokens, limit, deadline, self.check_waiter)
                     classic = path != actual_path
                 else:
                     payload = normalize(parsed, path, qwen4=qwen4, context_length=self.server.context_length)
@@ -961,10 +1031,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         if path == CHAT and payload.get("messages"):
                             payload["messages"] = chat_history(payload["messages"])
                             size = self.count_tokens(token_request(payload, path))
-                            tokens = size + payload["max_tokens"]
+                            limit = min(payload["max_tokens"], max(0, self.server.context_length - size))
+                            tokens = min(self.server.context_length, size + limit)
                         else:
-                            tokens = self.server.context_length
-                        reserved = self.server.reservations.acquire(min(self.server.context_length, tokens))
+                            tokens, limit = self.server.context_length, 0
+                        reserved = self.server.reservations.acquire(tokens, limit, deadline, self.check_waiter)
+                del parsed
+                if reserved and self.server.engine_model == AEON4:
+                    # An immediate request can have a write-half-closed peer
+                    # that still expects a response. Only poll while waiting.
+                    self.check_maintenance()
                 if qwen4 and "model" in payload:
                     payload["model"] = self.server.engine_model
                 if tensorfold:
@@ -994,6 +1070,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 worker.start()
                 buffered_worker = worker
             conn.request(self.command, upstream_path, body, headers)
+            del body
+            if is_request:
+                del payload
             try:
                 upstream = conn.getresponse()
             except (OSError, HTTPException) as exc:
@@ -1054,9 +1133,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             while chunk := upstream.read1(65536):
                 self.wfile.write(chunk)
+        except ClientDisconnected:
+            # No upstream call was made and the client is no longer listening.
+            return
         except RequestError as exc:
             if not started:
-                self.send_error_json(exc.status, str(exc))
+                # Guard accepts Retry-After up to 30s. Keep the separate
+                # maintenance response and legacy cooldowns unchanged.
+                busy = isinstance(exc, CapacityError) and self.server.engine_model == AEON4
+                self.send_error_json(exc.status, str(exc), 10 if busy else 60)
         except TimeoutError:
             if not started:
                 self.send_error_json(504, "The model server or request timed out.")
@@ -1075,7 +1160,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if reserved:
                 self.server.reservations.release(reserved)
             if acquired:
-                self.server.ingress.release()
+                self.server.ingress.release(acquired)
 
     def model_metadata(self, upstream, path, model_list):
         data = json.load(upstream)
@@ -1122,6 +1207,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             info_connection.close()
 
 
+class AEON4HTTPServer(ThreadingHTTPServer):
+    # Let simultaneous connects reach the bounded application gates.
+    request_queue_size = 32
+
+
 def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
                 context_length=QWEN4_CONTEXT, maintenance_file=None, pool_tokens=None, block_size=BLOCK):
     aeon = backend_kind == "aeon4"
@@ -1134,10 +1224,12 @@ def make_server(host, port, backend_host, backend_port, timeout_seconds, backend
         backend_kind = "qwen4"
     elif pool_tokens is not None or block_size != BLOCK:
         raise ValueError("KV budget override is reserved for the AEON4 profile")
-    server = ThreadingHTTPServer((host, port), BridgeHandler)
-    server.ingress = threading.BoundedSemaphore(10)
+    server_type = AEON4HTTPServer if aeon else ThreadingHTTPServer
+    server = server_type((host, port), BridgeHandler)
+    # At most ten loaded bodies. Extra AEON4 callers wait before upload.
+    server.ingress = AdmissionGate(10, 10, "Text ingress is busy.", 8 if aeon else 0)
     server.engine_model = AEON4 if aeon else QWEN4 if backend_kind == "qwen4" else CANONICAL
-    server.reservations = Reservations(pool_tokens if aeon else POOL_BUDGET, block_size)
+    server.reservations = Reservations(pool_tokens if aeon else POOL_BUDGET, block_size, paged=aeon)
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds

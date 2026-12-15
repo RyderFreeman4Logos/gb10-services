@@ -9,6 +9,11 @@ preset or `qwen-27b-latest-raw` for custom sampling. Both use the bridge on
 request deadline is keyed to the compatibility aliases. The checkpoint
 name has a shorter deadline at Guard.
 
+Keep eight active slots in the shared bridge. On AEON4, count the measured
+input and up to 65,536 initial output tokens plus block padding. Validate
+queueing with synthetic clients and preserve the full generation limits.
+Use the profile's paged admission probe only on a drained staging service.
+
 Before a change, inspect the last cutover receipt, active engine identity,
 KV pool, thermal controller and both pooling services. Keep the Qwen4
 artifacts available for rollback. A completed promotion needs no restart.
