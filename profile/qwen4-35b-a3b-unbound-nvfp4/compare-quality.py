@@ -433,7 +433,7 @@ def history_cases(seed):
 
 def tokenize(args, body):
     data = {
-        "model": ENGINE_MODEL if args.engine else RAW,
+        "model": args.engine_model if args.engine else RAW,
         "messages": body["messages"],
         "chat_template_kwargs": body["chat_template_kwargs"],
         "add_generation_prompt": True,
@@ -577,6 +577,7 @@ def self_test():
         timeout=3,
         url=(),
         engine=("test",),
+        engine_model=ENGINE_MODEL,
     )
     plan = list(tasks(opts))
     require(len(plan) == 18 and len(set(plan)) == 18)
@@ -695,6 +696,11 @@ def main():
         help="Optional direct engine base for /tokenize and /metrics only",
     )
     parser.add_argument(
+        "--engine-model",
+        choices=(ENGINE_MODEL, "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4"),
+        help="Served model ID for direct /tokenize in the prefix probe (default: Qwen4)",
+    )
+    parser.add_argument(
         "--profiles", nargs="+", choices=list(PROFILES), default=DEFAULT_PROFILES
     )
     parser.add_argument(
@@ -710,6 +716,9 @@ def main():
         help="Use the production generation and thinking limits for the scoring run",
     )
     args = parser.parse_args()
+    if args.engine_model and (not args.engine_url or args.run not in ("apc", "all")):
+        parser.error("--engine-model requires --engine-url and --run apc or all.")
+    args.engine_model = args.engine_model or ENGINE_MODEL
     if args.full:
         LIMIT, THINK = 393216, 262144
     if args.run == "offline":

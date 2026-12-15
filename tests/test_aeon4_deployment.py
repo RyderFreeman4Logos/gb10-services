@@ -1,11 +1,16 @@
 """Check what will actually ship, including identity and rollback dependencies."""
 
+import contextlib
 import importlib.util
+import io
+import json
+import sys
 import shlex
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch as mock_patch
 
 from scripts import gb10_thermal as thermal
 
@@ -21,6 +26,41 @@ def module(path):
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_staged_tokenizer_selection_keeps_generation_on_guard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "release"
+            subprocess.run([PROFILE / "stage.sh", stage], check=True)
+            probe = module(stage / "compare-quality.py")
+            aeon = json.loads((stage / "artifacts.lock.json").read_text())["model"]
+            cli = ["probe", "--run", "apc", "--url", "http://guard:18009"]
+            direct = ["--engine-url", "http://engine:30001"]
+            select = ["--engine-model", aeon]
+
+            def exercise(options):
+                _, _, body = next(probe.history_cases(1))
+                reply = {"tokens": [1], "count": 1}
+                with mock_patch.object(probe, "fetch", return_value=reply) as fetch:
+                    probe.tokenize(options, body)
+                    target, route, payload, _ = fetch.call_args.args
+                    sent.append((target[1], route, payload["model"]))
+                self.assertEqual(options.url[1], "guard")
+                self.assertEqual(body["model"], "qwen-27b-latest-raw")
+                return True
+
+            sent = []
+            with mock_patch.object(probe, "run_apc", exercise):
+                for flags in ([], direct, direct + select):
+                    with mock_patch.object(sys, "argv", cli + flags):
+                        self.assertEqual(probe.main(), 0)
+                with mock_patch.object(sys, "argv", cli + select):
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        probe.main()
+            self.assertEqual(sent, [
+                ("guard", "/v1/tokenize", probe.RAW),
+                ("engine", "/tokenize", probe.ENGINE_MODEL),
+                ("engine", "/tokenize", aeon),
+            ])
+
     def test_private_bundle_and_engine_contract(self):
         with tempfile.TemporaryDirectory() as temp:
             stage = Path(temp) / "release"

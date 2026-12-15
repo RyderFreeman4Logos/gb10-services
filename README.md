@@ -1,14 +1,21 @@
 # GB10 AI Service Stack (DGX Spark OEM)
 
-## AEON4 NVFP4 candidate
+## Active text service on GB10
 
-Use the [AEON4 text-only runbook](profile/aeon4-35b-a3b-liberated-nvfp4/README.md) for the
-AEON-7 checkpoint and its matching MTP-1 image. Keep the Qwen4 seat
-available for rollback. Run exactly one release after artifact validation
-and an idle check. Check the live model root, shared KV budget, MTP counters,
-prefix hits, heat controller and both pooling services before accepting it.
+The [AEON4 profile](profile/aeon4-35b-a3b-liberated-nvfp4/README.md) is active.
+Use Guard on port 18009 with `qwen-27b-latest` for the enforced xhigh
+preset or `qwen-27b-latest-raw` for custom sampling. Both use the bridge on
+18010 and the same AEON4 engine on loopback port 30001. The extended
+request deadline is keyed to the compatibility aliases. The checkpoint
+name has a shorter deadline at Guard.
 
-## GB10 Qwen4 deployment
+Before a change, inspect the last cutover receipt, active engine identity,
+KV pool, thermal controller and both pooling services. Keep the Qwen4
+artifacts available for rollback. A completed promotion needs no restart.
+Use synthetic requests for verification. The older profile descriptions
+below apply to earlier deployments.
+
+## Qwen4 rollback profile
 
 For the Qwen4 seat follow the [profile](profile/qwen4-35b-a3b-unbound-nvfp4/README.md) and its Guard
 configuration. The AEON instructions below describe earlier deployments.

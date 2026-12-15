@@ -42,6 +42,38 @@ timeout policy and accepts lower budgets and custom sampling. Retain
 the old Qwen4 and Inkling IDs and tier behavior. Only send synthetic data
 to the acceptance scripts.
 
+## Verified deployment on 2026-12-14
+
+Release `63d3d72` used vLLM `0.33.0+aeon.sm121a` with a 40.5 GiB KV
+allocation after the first 34 GiB trial left too much memory idle.
+The second pass measured 1,838,481 cache tokens and admitted reservations
+against 1,653,760. Available memory ranged from 6.72 to 6.86 GiB across
+61 drained samples in 60.54 seconds. The lowest observed value under test
+was 5.95 GiB. Recheck on the target host before reusing the allocation.
+
+All three synthetic retrievals found their keys with 261,888, 524,032 and
+1,048,320 input tokens. Each reserved 256 output tokens. The short
+admission test completed eight concurrent requests at a 64-token output
+cap. With 16,425 input tokens each and a 393,216-token output cap, four
+completed and four received a capacity response. Eight slots share one
+pool. Always honor backoff when capacity is exhausted.
+
+Use `qwen-27b-latest` through Guard for long requests. The 19 compatibility
+names share a 48-hour ceiling on the tested Guard configuration. A proxy
+in front of Guard can impose a shorter limit. The engine ID below is for
+tokenization. Run the updated check from the repository root on an idle
+GB10. Generation still uses the Raw alias through Guard.
+
+```sh
+python3 profile/qwen4-35b-a3b-unbound-nvfp4/compare-quality.py \
+  --run apc --url http://100.105.4.92:18009 \
+  --engine-url http://127.0.0.1:30001 \
+  --engine-model AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4
+```
+
+The deployed release predates this diagnostic flag. Use the updated
+checkout for the check and keep existing release bundles immutable.
+
 ## Release and rollback
 
 1. From the repository root run `profile/aeon4-35b-a3b-liberated-nvfp4/stage.sh /absolute/new/stage`.
