@@ -221,6 +221,22 @@ def check_chat(base_url: str, model: str, max_tokens: int, timeout: int) -> bool
             tokens = data.get("usage", {}).get("completion_tokens", 0)
             print(f"OK  model={model}  tokens={tokens}  reply={content[:80]!r}")
             return True
+    except urllib.error.HTTPError as exc:
+        # Only report maintenance on a positive signal. Never echo arbitrary
+        # server error bodies, which may include sensitive request details.
+        if exc.code in (423, 503):
+            try:
+                body = json.loads(exc.read(4096))
+                maintenance = body.get("error", {}).get("code") == "maintenance"
+            except (ValueError, AttributeError, OSError):
+                maintenance = False
+            if maintenance:
+                retry = exc.headers.get("Retry-After", "") if exc.headers else ""
+                wait = f"  retry_after={retry}s" if re.fullmatch(r"[0-9]{1,6}", retry) else ""
+                print(f"FAIL  model={model}  maintenance (HTTP {exc.code}){wait}")
+                return False
+        print(f"FAIL  model={model}  error={exc}")
+        return False
     except Exception as e:
         print(f"FAIL  model={model}  error={e}")
         return False
