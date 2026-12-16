@@ -1,0 +1,35 @@
+# Upgrade the text seat only. Keep the two 95 drop-ins as the rollback pair.
+[Unit]
+Description=AEON4 35B A3B LIBERATED on GB10 (vLLM, NVFP4)
+Documentation=https://github.com/AEON-7/AEON4-35B-A3B-LIBERATED
+[Service]
+TimeoutStartSec=3900
+Restart=@RESTART@
+MemoryMax=71G
+ExecStartPre=/usr/bin/install -d -m 0700 %h/.cache/gb10-aeon4-vllm-035-b6fefb13
+ExecStart=
+ExecStart=/usr/bin/docker run --cidfile=%h/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid \
+    --name vllm-aeon-ultimate-uncensored-nvfp4 --label ai.nokeep.gb10.profile=aeon4-nvfp4 \
+    --cgroup-parent app.slice --gpus all --ipc host -p 127.0.0.1:30001:8000 --pull=never \
+    --mount type=bind,src=%h/models/hf/AEON4-35B-A3B-LIBERATED-NVFP4-143463c67b3b,dst=/models/aeon4,readonly \
+    --mount type=bind,src=%h/.cache/gb10-aeon4-vllm-035-b6fefb13,dst=/root/.cache \
+    -e AEON_DRAFT_LMHEAD_FP8=0 -e AEON_TARGET_LMHEAD_FP8=0 -e AEON_PLE_FILE_DIR= \
+    --ulimit memlock=-1 --ulimit stack=67108864 --memory-swappiness 0 --memory 71g --memory-swap 71g --oom-score-adj 800 \
+    -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+    -e MAX_JOBS=2 -e CMAKE_BUILD_PARALLEL_LEVEL=2 -e OMP_NUM_THREADS=2 -e VLLM_USE_RUST_FRONTEND=0 \
+    --entrypoint vllm ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:b6fefb133ea668ced7fdd276c5950cb0da07722870d95e53a2941d1540a9b95e \
+    serve /models/aeon4 --served-model-name AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4 \
+    --host 0.0.0.0 --port 8000 --trust-remote-code --language-model-only \
+    --dtype bfloat16 --kv-cache-dtype auto --attention-config.indexer_kv_dtype bf16 \
+    --engram-config '{"disk_offload":true}' --async-scheduling --moe-backend flashinfer_cutlass --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
+    --override-generation-config '{"repetition_penalty":1.0}' \
+    --max-model-len 1048576 --max-num-seqs 8 --max-num-batched-tokens 4096 \
+    --enable-chunked-prefill --enable-prefix-caching --gpu-memory-utilization 0.50 --kv-cache-memory-bytes @KV_BYTES@ \
+    --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 \
+    --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}'
+ExecStartPost=
+ExecStartPost=/usr/bin/python3 -I %h/.local/lib/aeon4-v035/verify_scope.py --aeon4 --await-container
+ExecStartPost=%h/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh
+ExecStartPost=/usr/bin/python3 -I %h/.local/lib/aeon4-v035/verify_scope.py --aeon4 --bind
+ExecStartPost=/usr/bin/bash %h/.local/lib/inkling-tensorfold/gb10_service_ready.sh chat http://127.0.0.1:30001 AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4 --deadline 3650 --chat-probe-tokens 32 --unit %n --container vllm-aeon-ultimate-uncensored-nvfp4
+ExecStartPost=-/usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/bash --noprofile --norc %h/.local/bin/gb10_retain_container_inspect.sh --snapshot-live --container vllm-aeon-ultimate-uncensored-nvfp4 --cidfile %h/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid --output %t/gb10-memory-guardian/last-aeon-ultimate-uncensored-nvfp4-inspect.json

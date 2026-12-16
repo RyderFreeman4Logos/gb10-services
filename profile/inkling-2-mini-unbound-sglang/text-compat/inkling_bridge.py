@@ -115,6 +115,11 @@ class ClientDisconnected(Exception):
     """The downstream peer closed while waiting for admission."""
 
 
+class MaintenanceError(RequestError):
+    def __init__(self):
+        super().__init__(503, "Text generation is temporarily paused for maintenance. Retry in 60 seconds.")
+
+
 class CapacityError(RequestError):
     def __init__(self, message):
         super().__init__(429, message)
@@ -812,12 +817,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
         # Request paths and upstream exception text can contain user data.
         pass
 
-    def send_json(self, status, obj, retry_after=60):
+    def send_json(self, status, obj, retry_after=None):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        if status == 429:
+        if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -827,7 +832,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         error_type = "server_error" if status >= 500 else "invalid_request_error"
         if status == 429:
             error_type = "rate_limit_error"
-        self.send_json(status, {"error": {"message": message, "type": error_type}}, retry_after)
+        self.send_json(status, {"error": {"message": message, "type": error_type}},
+                       retry_after if status == 429 else None)
 
     def do_GET(self):
         self.handle_proxy()
@@ -858,22 +864,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return None
         return self.rfile.read(length)
 
-    def maintenance_reply(self, catalog, path, model_list):
-        if catalog:
-            if model_list:
-                self.send_json(200, catalog)
-                return
-            model = unquote(path[len("/v1/models/"):])
-            for card in catalog["data"]:
-                if card["id"] == model:
-                    self.send_json(200, card)
-                    return
-            self.send_error_json(404, "The requested model does not exist.")
+    def send_maintenance_catalog(self, catalog, path, model_list):
+        if model_list:
+            self.send_json(200, catalog)
             return
-        self.send_json(429, {"error": {
-            "message": "Text generation is temporarily paused for maintenance. Retry in 60 seconds.",
-            "type": "rate_limit_error",
-        }})
+        model = unquote(path[len("/v1/models/"):])
+        for card in catalog["data"]:
+            if card["id"] == model:
+                self.send_json(200, card)
+                return
+        self.send_error_json(404, "The requested model does not exist.")
 
     def count_tokens(self, request):
         request = dict(request, model=self.server.engine_model)
@@ -939,7 +939,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def check_maintenance(self):
         if maintenance_catalog(self.server.maintenance_file, False) is not None:
-            raise RequestError(429, "Text generation is temporarily paused for maintenance.")
+            raise MaintenanceError
 
     def handle_proxy(self):
         self.close_connection = True
@@ -975,12 +975,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self.command == "GET" and (is_models or path in READ_ROUTES)
             ):
                 raise RequestError(404, "Route not found.")
-            # Drain valid uploads before replying so clients see the 429 rather
-            # than a connection reset, including clients sending long histories.
+            # Drain valid uploads so long histories also receive the error response.
             length = self.body_length() if is_request else 0
             deadline = start + ADMISSION_SECONDS
             if qwen4 and is_request:
                 try:
+                    self.check_maintenance()
                     acquired = self.server.ingress.take(1, deadline, self.check_waiter)
                 except RequestError:
                     self.read_body(length, discard=True)
@@ -988,8 +988,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             raw = self.read_body(length) if is_request else None
             catalog = maintenance_catalog(self.server.maintenance_file, is_models)
             if catalog is not None:
+                if not catalog:
+                    raise MaintenanceError
                 started = True
-                self.maintenance_reply(catalog, path, model_list)
+                self.send_maintenance_catalog(catalog, path, model_list)
                 return
             if is_request:
                 try:
@@ -1136,10 +1138,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except ClientDisconnected:
             # No upstream call was made and the client is no longer listening.
             return
+        except MaintenanceError as exc:
+            if not started:
+                # Guard retries 503 POSTs and may restart a healthy backend.
+                locked = self.server.guard_maintenance_lock and self.command == "POST"
+                self.send_json(423 if locked else exc.status, {"error": {
+                    "message": str(exc), "type": "server_error", "code": "maintenance",
+                }}, retry_after=60)
         except RequestError as exc:
             if not started:
-                # Guard accepts Retry-After up to 30s. Keep the separate
-                # maintenance response and legacy cooldowns unchanged.
+                # Guard accepts Retry-After up to 30s for AEON4 congestion.
                 busy = isinstance(exc, CapacityError) and self.server.engine_model == AEON4
                 self.send_error_json(exc.status, str(exc), 10 if busy else 60)
         except TimeoutError:
@@ -1213,7 +1221,8 @@ class AEON4HTTPServer(ThreadingHTTPServer):
 
 
 def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
-                context_length=QWEN4_CONTEXT, maintenance_file=None, pool_tokens=None, block_size=BLOCK):
+                context_length=QWEN4_CONTEXT, maintenance_file=None, pool_tokens=None, block_size=BLOCK,
+                *, guard_maintenance_lock=False):
     aeon = backend_kind == "aeon4"
     if aeon:
         if type(block_size) is not int or not 0 < block_size <= context_length:
@@ -1236,6 +1245,7 @@ def make_server(host, port, backend_host, backend_port, timeout_seconds, backend
     server.backend_kind = backend_kind
     server.context_length = context_length
     server.maintenance_file = maintenance_file
+    server.guard_maintenance_lock = guard_maintenance_lock
     return server
 
 
@@ -1250,6 +1260,8 @@ def main():
     parser.add_argument("--pool-tokens", type=int, help="AEON4 shared KV admission token cap")
     parser.add_argument("--context-length", type=int, default=QWEN4_CONTEXT, help="Qwen4 model context limit")
     parser.add_argument("--maintenance-file", help="Absolute path to the temporary, private /v1/models snapshot")
+    parser.add_argument("--guard-maintenance-lock", action="store_true",
+                        help="Return 423 for maintenance POSTs to prevent Guard retries. GET health still returns 503.")
     parser.add_argument("--timeout", type=float, default=1800, help="Upstream read timeout in seconds")
     args = parser.parse_args()
     if args.timeout <= 0:
@@ -1259,7 +1271,8 @@ def main():
     if args.maintenance_file is not None and not os.path.isabs(args.maintenance_file):
         parser.error("--maintenance-file must be an absolute path")
     with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout,
-                     args.backend_kind, args.context_length, args.maintenance_file, args.pool_tokens, args.block_size) as server:
+                     args.backend_kind, args.context_length, args.maintenance_file, args.pool_tokens, args.block_size,
+                     guard_maintenance_lock=args.guard_maintenance_lock) as server:
         server.serve_forever()
 
 

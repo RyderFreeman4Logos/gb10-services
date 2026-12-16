@@ -23,8 +23,13 @@ def next_size(sample, kv):
     diff = min(median - target * gib, low - 5.75 * gib, 16 * gib)
     step = gib // 8
     ceiling = (44 if sample["long"] else 40) * gib
+    if sample.get("tested_context") == 262144 and not sample["long"]:
+        # The 0.35 upgrade verifies only 262k. Stay below the observed cold
+        # compile limit and leave extra prefill headroom within the 5–7 GiB band.
+        ceiling = 38 * gib
+        diff = min(median - 6.625 * gib, low - 6 * gib, 4 * gib)
     result = min(ceiling, int((kv + diff) // step) * step)
-    if result < 10 * gib or (sample["long"] and result <= kv):
+    if result < 10 * gib or result == kv or (sample["long"] and result < kv):
         raise ValueError("No safe, distinct next allocation")
     return result
 

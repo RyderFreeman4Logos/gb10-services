@@ -91,13 +91,13 @@ def serve(server):
 
 class BridgeTest(unittest.TestCase):
     @contextmanager
-    def backend(self, *kind):
+    def backend(self, *kind, **options):
         with serve(ThreadingHTTPServer(("127.0.0.1", 0), Backend)) as upstream:
             upstream.calls = []
             upstream.model = bridge.QWEN4 if kind and kind[0] == "qwen4" else bridge.CANONICAL
             if kind and kind[0] == "aeon4":
                 upstream.model = bridge.AEON4
-            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", upstream.server_port, 2, *kind)
+            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", upstream.server_port, 2, *kind, **options)
             with serve(server) as server:
                 yield server.server_port, upstream.calls
 
@@ -108,10 +108,17 @@ class BridgeTest(unittest.TestCase):
             conn.request(method, path, body)
             response = conn.getresponse()
             self.assertEqual(response.status, expected)
-            if expected == 429:
+            raw = response.read()
+            if expected in (423, 429, 503):
                 self.assertEqual(response.getheader("Retry-After"), "60")
                 self.assertEqual(response.getheader("Cache-Control"), "no-store")
-            return response.getheader("Content-Type"), response.read()
+                error = json.loads(raw)["error"]
+                if expected in (423, 503):
+                    self.assertEqual(error["type"], "server_error")
+                    self.assertEqual(error["code"], "maintenance")
+                else:
+                    self.assertEqual(error["type"], "rate_limit_error")
+            return response.getheader("Content-Type"), raw
         finally:
             conn.close()
 
@@ -394,13 +401,40 @@ class BridgeTest(unittest.TestCase):
                     response = conn.getresponse()
                     self.assertEqual(response.status, 429)
                     self.assertEqual(response.getheader("Retry-After"), "10")
-                    response.read()
+                    self.assertEqual(json.loads(response.read())["error"]["type"], "rate_limit_error")
                     conn.close()
                     marker.touch()
-                    self.request(server.server_port, bridge.CHAT, "POST", {"model": bridge.QUALITY_MODEL}, expected=429)
+                    self.request(server.server_port, bridge.CHAT, "POST", {"model": bridge.QUALITY_MODEL}, expected=503)
                     self.assertEqual([path for path, _ in engine.calls], ["/tokenize"])
                 finally:
                     server.reservations.release(weight)
+
+    def test_maintenance_interrupts_queued_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "maintenance"
+            server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", 1, 2, "aeon4", 393216, marker, 400000)
+            with serve(server), concurrent.futures.ThreadPoolExecutor(1) as worker:
+                weight = server.ingress.take(10, 0, None)
+                try:
+                    pending = worker.submit(self.request, server.server_port, bridge.CHAT, "POST", {}, expected=503)
+                    end = time.monotonic() + 2
+                    while not server.ingress.waiters and time.monotonic() < end:
+                        time.sleep(0.01)
+                    self.assertEqual(len(server.ingress.waiters), 1)
+                    marker.touch()
+                    pending.result(timeout=2)
+                    self.assertEqual(server.ingress.waiters, [])
+                finally:
+                    server.ingress.release(weight)
+
+    def test_legacy_ingress_congestion_keeps_rate_limit_response(self):
+        server = bridge.make_server("127.0.0.1", 0, "127.0.0.1", 1, 2, "qwen4")
+        with serve(server):
+            weight = server.ingress.take(10, 0, None)
+            try:
+                self.request(server.server_port, bridge.CHAT, "POST", {}, expected=429)
+            finally:
+                server.ingress.release(weight)
 
     def test_aeon4_requires_bounded_pool(self):
         for budget in (None, -1, 1048576, bridge.POOL_BUDGET + 1):
@@ -824,14 +858,43 @@ class BridgeTest(unittest.TestCase):
                     self.request(port, "/v1/models/unknown", expected=404)
                     self.request(port, "/v1/embeddings", "POST", {}, expected=404)
                     for route in bridge.GENERATIONS | bridge.TOKENIZATION | {"/v1/responses/test/cancel"}:
-                        self.request(port, route, "POST", {"model": "aeon"}, expected=429)
+                        self.request(port, route, "POST", {"model": "aeon"}, expected=503)
                     for route in bridge.READ_ROUTES | {"/v1/responses/test"}:
-                        self.request(port, route, expected=429)
-                    self.request(port, bridge.CHAT, "POST", {"input": "x" * 1048576}, expected=429)
+                        self.request(port, route, expected=503)
+                    self.request(port, bridge.CHAT, "POST", {"input": "x" * 1048576}, expected=503)
                     self.assertEqual(calls, [])
                     path.unlink()
                     self.request(port, bridge.CHAT, "POST", {"model": "aeon"})
                     self.assertEqual(calls[0][1]["model"], bridge.QWEN4 if backend == "qwen4" else bridge.CANONICAL)
+
+    def test_guard_maintenance_lock_only_changes_paused_posts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "maintenance"
+            with self.backend("aeon4", 393216, marker, 400000, guard_maintenance_lock=True) as (port, calls):
+                marker.write_text("invalid")
+                marker.chmod(0o600)
+                self.request(port, "/v1/models", expected=503)
+                self.request(port, "/health", expected=503)
+                self.request(port, bridge.CHAT, "POST", {}, expected=423)
+                snapshot = {"object": "list", "data": [
+                    {"id": name, "max_model_len": 393216} for name in bridge.AEON4_MODELS
+                ]}
+                marker.write_text(json.dumps(snapshot))
+                self.assertEqual(json.loads(self.request(port, "/v1/models")[1]), snapshot)
+                self.request(port, "/health", expected=503)
+                self.request(port, "/v1/responses/test", expected=503)
+                for route in bridge.GENERATIONS | bridge.TOKENIZATION | {"/v1/responses/test/cancel"}:
+                    self.request(port, route, "POST", {}, expected=423)
+                self.assertEqual(calls, [])
+                marker.unlink()
+                self.request(port, bridge.CHAT, "POST", {"model": "aeon"})
+                self.assertEqual(calls[-1][0], bridge.CHAT)
+
+    def test_guard_maintenance_lock_cli_is_opt_in(self):
+        for flags in ([], ["--guard-maintenance-lock"]):
+            with mock.patch("sys.argv", ["inkling_bridge.py", *flags]), mock.patch.object(bridge, "make_server") as make:
+                bridge.main()
+                self.assertIs(make.call_args.kwargs["guard_maintenance_lock"], bool(flags))
 
     def test_maintenance_bad_marker_fails_closed_without_exposing_file_data(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -839,10 +902,11 @@ class BridgeTest(unittest.TestCase):
             self.assertIsNone(bridge.maintenance_catalog(path, True))
             with self.backend("qwen4", 327680, path) as (port, calls):
                 def blocked():
-                    _, body = self.request(port, "/v1/models", expected=429)
+                    self.request(port, "/health", expected=503)
+                    _, body = self.request(port, "/v1/models", expected=503)
                     self.assertNotIn(b"private-value", body)
                     self.assertNotIn(tmp.encode(), body)
-                    self.request(port, bridge.CHAT, "POST", {}, expected=429)
+                    self.request(port, bridge.CHAT, "POST", {}, expected=503)
                     self.assertEqual(calls, [])
 
                 for text in ("", "private-value", '{"data":[{}]}', '{"object":"list","data":[]}'):

@@ -14,6 +14,12 @@ input and up to 65,536 initial output tokens plus block padding. Validate
 queueing with synthetic clients and preserve the full generation limits.
 Use the profile's paged admission probe only on a drained staging service.
 
+For the 0.33 to 0.35 AEON4 engine update use the profile's
+`cutover.sh --upgrade-035` mode. Keep both 95 drop-ins and the old verifier
+for rollback. Verify the loaded image, native Responses budget, measured
+KV pool and 96 drop-ins before reporting promotion. The original migration
+mode starts from Qwen4.
+
 Before a change, inspect the last cutover receipt, active engine identity,
 KV pool, thermal controller and both pooling services. Keep the Qwen4
 artifacts available for rollback. A completed promotion needs no restart.

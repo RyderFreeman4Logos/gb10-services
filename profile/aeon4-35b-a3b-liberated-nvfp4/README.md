@@ -1,5 +1,45 @@
 # AEON4 on the shared GB10
 
+## In-place engine update
+
+The [author's vLLM 0.35.0 release](https://github.com/AEON-7/vllm-ultimate-dgx-spark/blob/b11042538aaf1bf9c5118ceeaedb003a27aaf201/README.md)
+uses a new ARM64 image. The 96 drop-in pins its OCI index and the installer
+verifies the ARM64 image ID. This shared host uses the release's native
+disk offload for the n-gram table and native Responses thinking budget.
+Keep MTP-1, BF16 output head, KV and indexer, eight active sequences, and
+the original NVFP4 checkpoint. The dedicated server DFlash2 launch changes
+the block layout, output precision and context capacity. Its performance
+results do not describe this deployment.
+
+Run `stage.sh` with a new absolute directory and copy that directory to
+GB10. Pull the digest in `96-aeon4-v035.conf.in` via the rootless daemon.
+From the new bundle use `bash cutover.sh --upgrade-035 --preflight`, then
+`bash cutover.sh --upgrade-035 --deploy` once. The installer requires
+the original pair of 95 drop-ins, the matching rollback image and verifier,
+and the bridge from d4e945e. It keeps the old Responses backport and PLE
+directory for rollback. It uses a separate compiler cache, scope verifier and bridge file.
+The 0.35 trial starts with 34 GiB of KV. With 262k verified it can adjust
+toward 6.625 GiB available, with a ceiling of 38 GiB KV. The 39.5 GiB
+cold start exited with status 137 near the 5 GiB protection threshold.
+The admission pool is measured on each start. A later configuration
+collision defers rollback and preserves the operator's files.
+
+The upgrade waits for idle Guard, engine and sockets, serves a temporary
+retry response, checks the candidate pool for a full 1,048,576-token
+reservation plus padding, and recalculates the bridge limit. It checks
+synthetic Chat, Responses and streaming, one 262,144-token context with 256
+reserved output tokens, and the 60-second memory plateau. It skips the
+concurrency sweep. A 1M catalog and capacity check does not prove 1M recall.
+Promotion requires identical model catalogs, verified no-swap scope, and
+unchanged Guard, embedding and reranker invocations. Check the run directory
+in `~/.local/state/gb10-aeon4-upgrade-20261216/latest-cutover` for
+`deploy.ok`, `rollback.ok` or a deferred rollback. If the process changes
+unexpectedly, check ownership and wait for drain before further action.
+The prior pair stays installed throughout. Removing the 96 pair in a
+drained, lifecycle-managed rollback reselects 0.33.
+
+## Original AEON4 installation
+
 Use the [single-node MTP-1 recipe](https://github.com/AEON-7/AEON4-35B-A3B-LIBERATED/blob/main/recipes/gb10-mtp1.sh)
 (Git blob `21983e7812c835f7e7be70f815f51cba301d06e2`) with the
 [pinned NVFP4 checkpoint](https://huggingface.co/AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4/tree/143463c67b3bdce6f350287525394b31481279a2).
@@ -43,6 +83,10 @@ this initial allowance.
 Allow ten resident uploads and eight additional waiters before reading
 bodies. Each stage serves waiters in arrival order within a shared 180s
 bridge admission deadline. Disconnects and maintenance cancel waiting.
+During a planned swap the bridge health endpoint returns HTTP 503 with
+a 60-second Retry-After and code `maintenance`. The Guard deployment uses
+`--guard-maintenance-lock` for HTTP 423 on paused POSTs. Guard would treat
+an upstream 503 on a generation as a failure eligible for automatic recovery.
 Capacity timeout or queue overflow returns HTTP 429 with a 10-second retry
 hint. Maintenance keeps its 60-second cooldown. The separate Qwen4 fallback
 continues to charge the full output and reject overcommit immediately.
@@ -93,7 +137,7 @@ python3 profile/qwen4-35b-a3b-unbound-nvfp4/compare-quality.py \
 The deployed release predates this diagnostic flag. Use the updated
 checkout for the check and keep existing release bundles immutable.
 
-## Release and rollback
+## Initial migration from Qwen4 and rollback
 
 1. From the repository root run `profile/aeon4-35b-a3b-liberated-nvfp4/stage.sh /absolute/new/stage`.
    Transfer that owner-only directory to GB10. On the target run

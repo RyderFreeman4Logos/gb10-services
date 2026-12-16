@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 HERE = Path(".")
 
 
-def plateau():
+def plateau(tested_context=1048576):
     values = []
     start = time.monotonic()
     while True:
@@ -33,7 +33,8 @@ def plateau():
         "min_kib": min(values),
         "max_kib": max(values),
         "median_kib": statistics.median(values),
-        "long": True,
+        "long": tested_context == 1048576,
+        "tested_context": tested_context,
         "accepted": len(values) >= 60
         and 5 * q.GIB_KIB <= min(values) <= max(values) <= 7 * q.GIB_KIB,
     }
@@ -58,6 +59,7 @@ def check(command, *options):
 
 
 def main():
+    upgrading = sys.argv[1:] == ["--engine-upgrade"]
     q.MODEL = bridge.AEON4
     q.CONTEXT = 1048576
     if not q.drained():
@@ -92,15 +94,30 @@ def main():
                 "300",
                 "--require-model",
                 q.MODEL,
+                *(
+                    [
+                        "--tests",
+                        "models",
+                        "chat",
+                        "raw",
+                        "tiny",
+                        "responses-tiny",
+                        "sse",
+                    ]
+                    if upgrading
+                    else []
+                ),
             )
-            check("admission_probe", "--paged")
+            if not upgrading:
+                check("admission_probe", "--paged")
         finally:
             server.shutdown()
             worker.join()
     q.record(HERE, phase="neighbors", **q.neighbors())
-    for n in (262144, 524288, q.CONTEXT):
+    # Check one long input on an engine update. No concurrency or throughput runs.
+    for n in (262144,) if upgrading else (262144, 524288, q.CONTEXT):
         long_context.probe(n)
-    result = plateau()
+    result = plateau(n)
     q.record(HERE, phase="plateau", **result)
     Path("plateau.json").write_text(json.dumps(result))
     q.record(HERE, phase="neighbors-after", **q.neighbors())

@@ -124,6 +124,65 @@ class DeploymentTests(unittest.TestCase):
             self.assertNotIn("--engram-config", args)
             self.assertFalse(any("POPULATE=1" in x for x in args))
 
+    def test_upgrade_pins_engine_and_native_protocol(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "release"
+            subprocess.run([PROFILE / "stage.sh", stage], check=True)
+            template = (stage / "96-aeon4-v035.conf.in").read_text()
+            old = module(stage / "verify_scope.py")
+            new = module(stage / "verify_scope_035.py")
+            self.assertNotEqual(old.AEON_IMAGE, new.AEON_IMAGE)
+            self.assertEqual(
+                new.AEON_IMAGE,
+                "ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:b6fefb133ea668ced7fdd276c5950cb0da07722870d95e53a2941d1540a9b95e",
+            )
+            self.assertEqual(
+                (stage / "verify_scope.py")
+                .read_text()
+                .replace(old.AEON_IMAGE, new.AEON_IMAGE),
+                (stage / "verify_scope_035.py").read_text(),
+            )
+            self.assertNotIn("responses.py", template)
+            self.assertNotIn("/ple", template)
+            self.assertEqual(template.count("aeon4-v035/verify_scope.py"), 2)
+            start = template.split("ExecStart=/usr/bin/docker ", 1)[1].split(
+                "\nExecStartPost=", 1
+            )[0]
+            args = shlex.split(start.replace(chr(92) + "\n", " "))
+            self.assertEqual(args[args.index(new.AEON_IMAGE) + 1 :][:4], old.AEON_ARGS)
+            for opt in (
+                "AEON_TARGET_LMHEAD_FP8=0",
+                "AEON_DRAFT_LMHEAD_FP8=0",
+                "AEON_PLE_FILE_DIR=",
+                "--enable-prefix-caching",
+            ):
+                self.assertIn(opt, args)
+            for key, expected in (
+                ("--max-model-len", "1048576"),
+                ("--max-num-seqs", "8"),
+                ("--attention-config.indexer_kv_dtype", "bf16"),
+                ("--dtype", "bfloat16"),
+                ("--kv-cache-dtype", "auto"),
+                ("--memory", "71g"),
+                ("--memory-swap", "71g"),
+                ("--engram-config", '{"disk_offload":true}'),
+                ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}'),
+            ):
+                self.assertEqual(args.count(key), 1)
+                self.assertEqual(args[args.index(key) + 1], expected)
+
+    def test_upgrade_tuning_keeps_cold_start_and_partial_prefill_headroom(self):
+        tune = module(PROFILE.parent / "qwen4-35b-a3b-unbound-nvfp4/tune.py")
+        gib = 2**30
+        def sample(free):
+            return dict(n=61, seconds=60, long=False, tested_context=262144,
+                        min_kib=free * 2**20, max_kib=free * 2**20, median_kib=free * 2**20)
+        self.assertEqual(tune.next_size(sample(9), 34 * gib), 36.375 * gib)
+        self.assertEqual(tune.next_size(sample(14), 35 * gib), 38 * gib)
+        self.assertLess(tune.next_size(sample(5.5), 34 * gib), 34 * gib)
+        with self.assertRaises(ValueError):
+            tune.next_size(sample(4.9), 34 * gib)
+
     def test_plateau_rejects_busy_or_outside_envelope(self):
         import sys
         from unittest.mock import patch

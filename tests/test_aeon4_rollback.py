@@ -25,8 +25,8 @@ case $cmd in
     if [[ $2 == restart && $3 == inkling* && $MODE == gate-read-error ]]; then touch "$HOME/bridge-read"; fi
     if [[ $2 == show ]]; then
       case $* in
-        *" -p Restart "*) if [[ -e "$HOME/run/systemd/user/vllm-aeon-ultimate-uncensored-nvfp4.service.d/96-aeon4-trial.conf" ]]; then echo no; else echo on-failure; fi;;
-        *DropInPaths*) find "$HOME" -name '9[56]-*conf';;
+        *" -p Restart "*) if compgen -G "$HOME/run/systemd/user/vllm-aeon-ultimate-uncensored-nvfp4.service.d/*trial.conf" >/dev/null; then echo no; else echo on-failure; fi;;
+        *DropInPaths*) find "$HOME" -name '9[568]-*conf';;
         *InvocationID*)
           if [[ $3 == inkling* && -e "$HOME/bridge-read" ]]; then rm "$HOME/bridge-read";exit 19;fi
           if [[ $3 == vllm-aeon* ]]; then
@@ -35,40 +35,55 @@ case $cmd in
         *ActiveState*) cat "$HOME/unit";;
       esac
     fi;;
-  sleep|ss|sha256sum) :;;
+  sleep|ss) :;;
+  sha256sum) if [[ $* != *release.sha256* && $* != *SHA256SUMS.txt* ]]; then cat >/dev/null;fi;;
   awk) if [[ ${!#} != /proc/meminfo ]]; then exec /usr/bin/awk "$@"; fi;;
   uname) echo aarch64;;
   df) echo 200000000000;;
   docker)
     case $1 in
-      image) if [[ $3 == --platform ]];then echo 'sha256:8b8903bce6ce324a2031c9d8d6b7feb66f5acea10c6e0ce8e5b46fdec44a2344 linux arm64';else echo 'sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286 linux arm64';fi;;
+      image) if [[ $* == *b6fefb13* ]]; then echo 'sha256:d3ea3824e6c9cb9dcf12d30bf10da8fc698f4ec904c16548c4c9a1dc62e4a7d7 linux arm64';elif [[ $3 == --platform ]];then echo 'sha256:8b8903bce6ce324a2031c9d8d6b7feb66f5acea10c6e0ce8e5b46fdec44a2344 linux arm64';else echo 'sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286 linux arm64';fi;;
       create) printf %064d 1;;
-      cp) echo original >"$3";;
+      cp) if [[ "$MODE" == bad-protocol ]];then echo original >"$3";else printf 'RESPONSES_TOOL_ADAPTER = object()\nthinking_token_budget: ThinkingTokenBudget\nthinking_token_budget=self.thinking_token_budget\n' >"$3";fi;;
       rm|ps) :;;
     esac;;
   curl)
     case $* in
       */metrics) printf 'llm_guard_proxy_generation_active 0\nllm_guard_proxy_generation_queued 0\n';;
-      */v1/models) echo '{"object":"list","data":[{"id":"nokeepai/Qwen4-35B-A3B-Unbound"},{"id":"qwen-27b-latest-raw"}]}';;
-      */chat/completions) echo 429;;
+      */v1/models) echo '{"object":"list","data":[{"id":"nokeepai/Qwen4-35B-A3B-Unbound"},{"id":"AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4"},{"id":"qwen-27b-latest-raw"}]}';;
+      */chat/completions)
+        for arg in "$@"; do
+          if [[ "$arg" == */gate.reply ]]; then echo '{"error":{"code":"maintenance"}}' >"$arg";fi
+        done
+        echo 423;;
     esac;;
   python3)
     case $* in
       *--aeon4*--await-container*) if [[ "$MODE" == foreign-start ]];then exit 19;fi;;
-      *patch_responses*) echo patched > "${!#}";;
+      *patch_responses*) [[ $UPGRADE == 0 ]] || exit 32; echo patched > "${!#}";;
       *verify_artifacts*) if [[ "$MODE" == bad-snapshot ]]; then exit 8; fi; echo '{"ok":true,"files":34,"shards":15}';;
       *accept.py\ pool) echo '{"pool_tokens":1500000,"block_size":256}';;
       *accept.py\ public)
-        ! compgen -G "$HOME/.config/systemd/user/*/95-*conf" >/dev/null || exit 20
+        ! compgen -G "$HOME/.config/systemd/user/*/$((95+UPGRADE))-*conf" >/dev/null || exit 20
+        if [[ "$MODE" == late-collision ]]; then
+          echo external >"$HOME/.config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
+        fi
         if [[ "$MODE" == public-drift ]]; then printf %032x 99 >"$HOME/id"; exit 14;fi
         if [[ "$MODE" == rollback-drift ]]; then touch "$HOME/reclaim"; exit 15;fi
         if [[ "$MODE" == public-fail ]]; then exit 12; fi
         if [[ "$MODE" == public-crash ]]; then echo failed >"$HOME/unit";rm "$HOME/.local/state/gb10-vllm-cids/"*.cid; exit 13; fi;;
       *qualify.drained*) if grep -q failed "$HOME/unit";then exit 1;fi;;
-      *trial.py)
+      *trial.py|*trial.py\ --engine-upgrade)
+        if [[ $UPGRADE == 1 ]];then [[ $* == *--engine-upgrade* ]] || exit 31;fi
         if [[ "$MODE" == drift ]]; then printf %032x 99 >"$HOME/id"; exit 10;fi
         if [[ "$MODE" == trial-fail ]];then exit 11;fi
-        if [[ "$MODE" == tune && $PWD == *probe-1 ]]; then echo '{"accepted":false,"long":true}' >plateau.json;else echo '{"accepted":true,"long":true}' >plateau.json;fi;;
+        ok=true
+        if [[ "$MODE" == tune && $PWD == *probe-1 ]]; then ok=false;fi
+        if [[ $UPGRADE == 1 ]];then
+          echo '{"accepted":'$ok',"long":false,"tested_context":262144}' >plateau.json
+        else
+          echo '{"accepted":'$ok',"long":true}' >plateau.json
+        fi;;
       *tune.py*) echo 38654705664;;
     esac;;
   *) exit 99;;
@@ -76,7 +91,7 @@ esac
 """
 
 
-def run(mode, exp, calls):
+def run(mode, exp, calls, upgrade=False):
     with tempfile.TemporaryDirectory() as t:
         home = pathlib.Path(t)
 
@@ -141,6 +156,7 @@ def run(mode, exp, calls):
             "dirname",
             "mktemp",
             "install",
+            "ln",
             "mv",
             "cp",
             "rm",
@@ -160,13 +176,51 @@ def run(mode, exp, calls):
             "sort",
         ]:
             (home / "bin" / name).symlink_to("/usr/bin/" + name)
+        flags = []
+        state = ".local/state/gb10-aeon4-20261214"
+        rollback_files = []
+        if upgrade:
+            flags.append("--upgrade-035")
+            state = ".local/state/gb10-aeon4-upgrade-20261216"
+            (home / ".cache/gb10-aeon4-ple-143463c67b3b").mkdir(parents=True)
+            for name in ("inkling-text-compat", "vllm-aeon-ultimate-uncensored-nvfp4"):
+                rollback_files.append(
+                    write(
+                        f".config/systemd/user/{name}.service.d/95-aeon4.conf",
+                        "ExecStart=old-aeon",
+                    )
+                )
+            for name in ("verify_scope.py", "inkling_bridge.py", "responses.py"):
+                source = home / "release" / name
+                rollback_files.append(
+                    write(
+                        ".local/lib/aeon4-liberated/" + name,
+                        source.read_text()
+                        if name != "responses.py"
+                        else "only old engine",
+                    )
+                )
+            write(
+                ".local/bin/gb10_thermal.py",
+                (home / "release/gb10_thermal.py").read_text(),
+            )
+            if mode == "collision":
+                write(
+                    ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf",
+                    "external",
+                )
+        snapshot = {
+            f: f.read_bytes()
+            for f in rollback_files + [home / ".local/bin/gb10_thermal.py"]
+        }
         p = subprocess.run(
-            ["/bin/bash", "-ex", "./cutover.sh", "--deploy"],
+            ["/bin/bash", "-ex", "./cutover.sh", *flags, "--deploy"],
             check=False,
             cwd=home / "release",
             env={
                 "HOME": t,
                 "MODE": mode,
+                "UPGRADE": str(int(upgrade)),
                 "XDG_RUNTIME_DIR": t + "/run",
                 "PATH": t + "/bin",
             },
@@ -174,13 +228,43 @@ def run(mode, exp, calls):
             timeout=30,
         )
         actual = [l.split()[0] for l in (home / "life").read_text().splitlines()]
-        found = list(home.glob(".local/state/gb10-aeon4-20261214/cutover.*/" + exp))
+        found = list(home.glob(state + "/cutover.*/" + exp))
         good = (
             (p.returncode == 0) == (exp == "deploy.ok")
             and (bool(found) if mode != "bad-snapshot" else p.returncode == 8)
             and actual == calls
         )
-        if mode in ["public-crash", "public-fail", "trial-fail"]:
+        if upgrade:
+            if mode == "collision":
+                conflict = (
+                    home
+                    / ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
+                )
+                good = (
+                    p.returncode != 0
+                    and actual == []
+                    and conflict.read_text() == "external"
+                    and not found
+                    and not list(home.glob(state + "/cutover.*"))
+                )
+            elif mode == "late-collision":
+                conflict = home / ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
+                good = good and conflict.read_text().strip() == "external"
+            elif mode == "bad-protocol":
+                good = (
+                    p.returncode != 0
+                    and actual == []
+                    and not found
+                    and not list(home.glob(state + "/cutover.*"))
+                )
+            elif exp != "rollback.deferred":
+                deployed = list(home.glob(".config/systemd/user/*/96-aeon4-v035.conf"))
+                good = good and len(deployed) == (2 if exp == "deploy.ok" else 0)
+                good = good and not list(home.glob("run/systemd/user/*/9[89]-*"))
+            good = good and all(
+                path.read_bytes() == data for path, data in snapshot.items()
+            )
+        elif mode in ["public-crash", "public-fail", "trial-fail"]:
             good = (
                 good
                 and not list(home.glob(".config/systemd/user/*/95-*"))
@@ -193,6 +277,21 @@ def run(mode, exp, calls):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_engine_upgrade_keeps_original_pair(self):
+        for mode, evidence, starts in (
+            ("success", "deploy.ok", 1),
+            ("tune", "deploy.ok", 2),
+            ("collision", "deploy.ok", 0),
+            ("late-collision", "rollback.deferred", 1),
+            ("bad-protocol", "deploy.ok", 0),
+            ("trial-fail", "rollback.ok", 2),
+            ("public-fail", "rollback.ok", 2),
+            ("public-crash", "rollback.ok", 2),
+            ("foreign-start", "rollback.deferred", 1),
+        ):
+            with self.subTest(mode=mode):
+                run(mode, evidence, ["stop", "start"] * starts, upgrade=True)
+
     def test_deploy_or_restore(self):
         for m, e, n in [
             ("success", "deploy.ok", 1),

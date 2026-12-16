@@ -119,7 +119,7 @@ before=$(inv "$unit")
 test -n "$before"
 mkdir -p "$runtime/systemd/user/$unit.d" "$runtime/systemd/user/$proxy.d" "$lib"
 get "$bridge/v1/models" | jq -e '{object:"list",data:.data} | select(.data|length>0)' >"$run/maintenance.json"
-sed "/^ExecStart=./s|$| --maintenance-file $run/maintenance.json|" 90-qwen4-bridge.conf >"$run/gate.conf"
+sed "/^ExecStart=./s|$| --guard-maintenance-lock --maintenance-file $run/maintenance.json|" 90-qwen4-bridge.conf >"$run/gate.conf"
 open_bridge() {
     rm -f -- "$gate" && sys daemon-reload && sys restart "$proxy" || return 1
     for _ in {1..30}; do
@@ -134,7 +134,7 @@ maintenance() {
     for _ in {1..30}; do
         code=$(curl -sS --noproxy '*' --max-time 4 -o /dev/null -w '%{http_code}' \
             -H 'Content-Type: application/json' --data '{}' "$bridge/v1/chat/completions") || code=000
-        if [[ "$code" == 429 ]]; then
+        if [[ "$code" == 423 ]]; then
             models "$bridge" >"$run/gate.models" && cmp "$run/bridge.before" "$run/gate.models"
             return $?
         fi
