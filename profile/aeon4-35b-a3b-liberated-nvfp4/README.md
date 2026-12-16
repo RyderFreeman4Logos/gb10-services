@@ -19,10 +19,29 @@ the original pair of 95 drop-ins, the matching rollback image and verifier,
 and the bridge from d4e945e. It keeps the old Responses backport and PLE
 directory for rollback. It uses a separate compiler cache, scope verifier and bridge file.
 The 0.35 trial starts with 34 GiB of KV. With 262k verified it can adjust
-toward 6.625 GiB available, with a ceiling of 38 GiB KV. The 39.5 GiB
+toward 6.625 GiB available, with a cold ceiling of 38 GiB KV. The 39.5 GiB
 cold start exited with status 137 near the 5 GiB protection threshold.
 The admission pool is measured on each start. A later configuration
 collision defers rollback and preserves the operator's files.
+
+After a 34 then 38 GiB run with a verified rollback and over 7 GiB
+available for the entire second plateau, the operator can add
+`--resume-from-38` after `--upgrade-035`. This requires a matching local
+cache seed from the first candidate, the same 0.33 rollback pair and a
+successful 262k probe. Use it only for this recovery with its original
+private receipts. Seeded starts can use up to 39.875 GiB of KV when the
+previous startup low still projects at least 5.5 GiB free. The same
+runtime limits and functional checks apply to both paths.
+
+The owner-only NVMe directories preserve compiler outputs across container
+recreation. Keep the original in-container paths for Triton, CUDA and
+TileLang because cache manifests can hold absolute paths. FlashInfer and
+vLLM use the image-specific `/root/.cache` mount. Only seed caches from the
+same trusted engine, device and runtime. A cold cache is valid. Never copy
+kernels from a different image or a shared writable directory.
+The compiler build and Triton warmup limits do not change the eight active
+sequences or the two OpenMP threads. Some CuTe kernels still compile each
+time. GPU graph capture and workspace memory are not disk caches.
 
 The upgrade waits for idle Guard, engine and sockets, serves a temporary
 retry response, checks the candidate pool for a full 1,048,576-token

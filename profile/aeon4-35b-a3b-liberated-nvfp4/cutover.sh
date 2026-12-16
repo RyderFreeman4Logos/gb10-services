@@ -206,6 +206,38 @@ verify_source() {
 }
 exec 9>"$runtime/inkling-throughput-profile.lock"
 flock -n 9
+initial_kv=$((34 * 1024**3))
+tune_args=()
+if ((upgrade)) && [[ ${1:-} == --resume-from-38 ]]; then
+    # Resume only from this host's successfully rolled back, excess-free-RAM
+    # trial. Never skip verification, drain or the next functional probe.
+    shift
+    resume=$(cat "$state/latest-cutover")
+    [[ ! -L $resume && ${resume%/*} == "$state" && ${resume##*/} =~ ^cutover\.[A-Za-z0-9]{8}$ &&
+       -s $resume/rollback.ok && ! -e $resume/deploy.ok && ! -e $resume/probe-3 ]]
+    previous_attempt="$resume/probe-2"
+    grep -Fq -- "--entrypoint vllm $image " "$previous_attempt/candidate.conf"
+    grep -Fq -- '--kv-cache-memory-bytes 40802189312 ' "$previous_attempt/candidate.conf"
+    jq -e '.ok and .context == 1048576 and .prefix_caching' "$previous_attempt/post.json" >/dev/null
+    jq -e '.accepted == false and .tested_context == 262144 and .long == false and .min_kib > 7340032' \
+        "$previous_attempt/plateau.json" >/dev/null
+    cmp "$prev" "$resume/text.before"
+    cmp "$oldbridge" "$resume/bridge.before.conf"
+    (
+        cd "$HOME/.cache/gb10-aeon4-jit-035-b6fefb13"
+        seed_id=$(cat cid)
+        [[ $seed_id =~ ^[a-f0-9]{64}$ && $seed_id == "$(cat "$resume/probe-1/cid")" ]]
+        sha256sum --check --strict --quiet files.sha256
+    )
+    tune_args=(--seeded)
+    initial_kv=$(python3 -I tune.py "$previous_attempt/plateau.json" 40802189312 "${tune_args[@]}")
+    [[ $initial_kv =~ ^[0-9]+$ ]]
+    ((initial_kv > 40802189312 && initial_kv <= 319 * 1024**3 / 8))
+    # Preserve at least 5.5 GiB even at the preceding 38 GiB startup low.
+    awk -v delta="$((initial_kv - 40802189312))" '
+        $2 == "startup" { seen++; if ($3 * 1024 < 5905580032 + delta) bad=1 }
+        END { exit (!seen || bad) }' "$previous_attempt/memory.tsv"
+fi
 verify_source
 neighbors
 docker image inspect --platform linux/arm64 "$image" --format '{{.Id}} {{.Os}} {{.Architecture}}' |
@@ -439,7 +471,7 @@ replacing=1
 life stop
 previous=$before
 # The heat controller changes only while the text container is absent.
-kv=$((34 * 1024**3))
+kv=$initial_kv
 trial_args=()
 if ((upgrade)); then
     # The first cold 0.35 compilation exhausted headroom at 39.5 GiB.
@@ -485,7 +517,7 @@ for pass in 1 2 3; do
     cat "$attempt/plateau.json"
     if jq -e '.accepted==true' "$attempt/plateau.json" >/dev/null; then break; fi
     [[ $pass -lt 3 ]]
-    kv=$(python3 -I tune.py "$attempt/plateau.json" "$kv")
+    kv=$(python3 -I tune.py "$attempt/plateau.json" "$kv" "${tune_args[@]}")
     drain
     [[ $(inv "$unit") == "$candidate" ]]
     life stop

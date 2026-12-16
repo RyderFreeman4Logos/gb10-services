@@ -7,16 +7,22 @@ TimeoutStartSec=3900
 Restart=@RESTART@
 MemoryMax=71G
 ExecStartPre=/usr/bin/install -d -m 0700 %h/.cache/gb10-aeon4-vllm-035-b6fefb13
+ExecStartPre=/usr/bin/install -d -m 0700 %h/.cache/gb10-aeon4-jit-035-b6fefb13/.triton/cache %h/.cache/gb10-aeon4-jit-035-b6fefb13/.nv/ComputeCache %h/.cache/gb10-aeon4-jit-035-b6fefb13/.tilelang/cache
 ExecStart=
 ExecStart=/usr/bin/docker run --cidfile=%h/.local/state/gb10-vllm-cids/vllm-aeon-ultimate-uncensored-nvfp4.cid \
     --name vllm-aeon-ultimate-uncensored-nvfp4 --label ai.nokeep.gb10.profile=aeon4-nvfp4 \
     --cgroup-parent app.slice --gpus all --ipc host -p 127.0.0.1:30001:8000 --pull=never \
     --mount type=bind,src=%h/models/hf/AEON4-35B-A3B-LIBERATED-NVFP4-143463c67b3b,dst=/models/aeon4,readonly \
     --mount type=bind,src=%h/.cache/gb10-aeon4-vllm-035-b6fefb13,dst=/root/.cache \
+    --mount type=bind,src=%h/.cache/gb10-aeon4-jit-035-b6fefb13/.triton/cache,dst=/root/.triton/cache \
+    --mount type=bind,src=%h/.cache/gb10-aeon4-jit-035-b6fefb13/.nv/ComputeCache,dst=/root/.nv/ComputeCache \
+    --mount type=bind,src=%h/.cache/gb10-aeon4-jit-035-b6fefb13/.tilelang/cache,dst=/root/.tilelang/cache \
     -e AEON_DRAFT_LMHEAD_FP8=0 -e AEON_TARGET_LMHEAD_FP8=0 -e AEON_PLE_FILE_DIR= \
     --ulimit memlock=-1 --ulimit stack=67108864 --memory-swappiness 0 --memory 71g --memory-swap 71g --oom-score-adj 800 \
     -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
-    -e MAX_JOBS=2 -e CMAKE_BUILD_PARALLEL_LEVEL=2 -e OMP_NUM_THREADS=2 -e VLLM_USE_RUST_FRONTEND=0 \
+    -e MAX_JOBS=1 -e CMAKE_BUILD_PARALLEL_LEVEL=1 -e FLASHINFER_NVCC_THREADS=1 \
+    -e VLLM_TRITON_JIT_WARMUP_NUM_THREADS=1 -e CUTE_DSL_CACHE_DIR=/root/.cache/cute_dsl \
+    -e TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor -e OMP_NUM_THREADS=2 -e VLLM_USE_RUST_FRONTEND=0 \
     --entrypoint vllm ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:b6fefb133ea668ced7fdd276c5950cb0da07722870d95e53a2941d1540a9b95e \
     serve /models/aeon4 --served-model-name AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4 \
     --host 0.0.0.0 --port 8000 --trust-remote-code --language-model-only \

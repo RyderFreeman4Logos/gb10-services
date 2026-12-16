@@ -84,7 +84,7 @@ case $cmd in
         else
           echo '{"accepted":'$ok',"long":true}' >plateau.json
         fi;;
-      *tune.py*) echo 38654705664;;
+      *tune.py*) if [[ "$MODE" == resume* ]];then echo 42144366592;else echo 38654705664;fi;;
     esac;;
   *) exit 99;;
 esac
@@ -204,6 +204,22 @@ def run(mode, exp, calls, upgrade=False):
                 ".local/bin/gb10_thermal.py",
                 (home / "release/gb10_thermal.py").read_text(),
             )
+            if mode.startswith("resume"):
+                flags.append("--resume-from-38")
+                root = state + "/cutover.abcdefgh"
+                write(state + "/latest-cutover", str(home / root))
+                write(root + "/text.before", "ExecStart=old-aeon")
+                write(root + "/bridge.before.conf", "ExecStart=old-aeon")
+                write(root + "/rollback.ok")
+                write(root + "/probe-1/cid", "e" * 64)
+                seed = ".cache/gb10-aeon4-jit-035-b6fefb13"
+                write(seed + "/cid", "e" * 64 + "\n" if mode == "resume" else "b" * 64)
+                write(seed + "/files.sha256")
+                template = (home / "release/96-aeon4-v035.conf.in").read_text()
+                write(root + "/probe-2/candidate.conf", template.replace("@KV_BYTES@", "40802189312"))
+                write(root + "/probe-2/memory.tsv", "12 startup 8100000 56000 56000")
+                write(root + "/probe-2/post.json", '{"ok":true,"context":1048576,"prefix_caching":true}')
+                write(root + "/probe-2/plateau.json", '{"accepted":false,"long":false,"tested_context":262144,"min_kib":8500000}')
             if mode == "collision":
                 write(
                     ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf",
@@ -247,6 +263,10 @@ def run(mode, exp, calls, upgrade=False):
                     and not found
                     and not list(home.glob(state + "/cutover.*"))
                 )
+            elif mode == "resume-bad":
+                good = p.returncode != 0 and actual == [] and not found
+            elif mode == "resume":
+                good = good and "kv_bytes=42144366592" in p.stdout.decode()
             elif mode == "late-collision":
                 conflict = home / ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
                 good = good and conflict.read_text().strip() == "external"
@@ -281,6 +301,8 @@ class Lifecycle(unittest.TestCase):
         for mode, evidence, starts in (
             ("success", "deploy.ok", 1),
             ("tune", "deploy.ok", 2),
+            ("resume", "deploy.ok", 1),
+            ("resume-bad", "deploy.ok", 0),
             ("collision", "deploy.ok", 0),
             ("late-collision", "rollback.deferred", 1),
             ("bad-protocol", "deploy.ok", 0),

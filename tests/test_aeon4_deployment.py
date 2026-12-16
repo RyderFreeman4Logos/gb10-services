@@ -150,10 +150,22 @@ class DeploymentTests(unittest.TestCase):
             )[0]
             args = shlex.split(start.replace(chr(92) + "\n", " "))
             self.assertEqual(args[args.index(new.AEON_IMAGE) + 1 :][:4], old.AEON_ARGS)
+            for folder in (".nv/ComputeCache", ".triton/cache", ".tilelang/cache"):
+                self.assertIn(
+                    f"type=bind,src=%h/.cache/gb10-aeon4-jit-035-b6fefb13/{folder},dst=/root/{folder}",
+                    args,
+                )
             for opt in (
                 "AEON_TARGET_LMHEAD_FP8=0",
                 "AEON_DRAFT_LMHEAD_FP8=0",
                 "AEON_PLE_FILE_DIR=",
+                "MAX_JOBS=1",
+                "CMAKE_BUILD_PARALLEL_LEVEL=1",
+                "VLLM_TRITON_JIT_WARMUP_NUM_THREADS=1",
+                "FLASHINFER_NVCC_THREADS=1",
+                "CUTE_DSL_CACHE_DIR=/root/.cache/cute_dsl",
+                "TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor",
+                "OMP_NUM_THREADS=2",
                 "--enable-prefix-caching",
             ):
                 self.assertIn(opt, args)
@@ -179,6 +191,7 @@ class DeploymentTests(unittest.TestCase):
                         min_kib=free * 2**20, max_kib=free * 2**20, median_kib=free * 2**20)
         self.assertEqual(tune.next_size(sample(9), 34 * gib), 36.375 * gib)
         self.assertEqual(tune.next_size(sample(14), 35 * gib), 38 * gib)
+        self.assertEqual(tune.next_size(sample(9), 38 * gib, seeded=True), 39.875 * gib)
         self.assertLess(tune.next_size(sample(5.5), 34 * gib), 34 * gib)
         with self.assertRaises(ValueError):
             tune.next_size(sample(4.9), 34 * gib)
