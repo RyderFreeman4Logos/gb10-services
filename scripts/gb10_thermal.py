@@ -140,22 +140,30 @@ def pace(cid):
 
 
 class Guard:
-    def __init__(self):
+    def __init__(self, *, early=False):
+        self.early = early
         self.hot_since = None
         self.cool = self.until = 0
 
     def sample(self, now, values):
         if self.until:
-            self.cool = self.cool + 1 if values and max(values) <= 82000 else 0
-            if values is None or self.cool >= 3 or now >= self.until:
+            cool_target = 79000 if self.early else 82000
+            self.cool = self.cool + 1 if values and max(values) <= cool_target else 0
+            if (
+                values is None
+                or self.cool >= (6 if self.early else 3)
+                or now >= self.until
+            ):
                 restore()
                 self.until = self.cool = 0
             return
-        if values is None or min(values) < 88000:
+        # On long Shared prefills a one-second rise can exceed the
+        # qualification cutoff before the normal two-second debounce.
+        if values is None or min(values) < (83000 if self.early else 88000):
             self.hot_since = None
-        elif self.hot_since is None:
+        elif not self.early and self.hot_since is None:
             self.hot_since = now
-        elif now - self.hot_since >= 2:
+        elif self.early or now - self.hot_since >= 2:
             self.hot_since = None
             print(f"sustained heat TSOC/TGPU (mC): {values}", flush=True)
             if pace(target()):
@@ -173,9 +181,9 @@ def heartbeat():
             )
 
 
-def run():
+def run(*, early=False):
     restore()
-    guard = Guard()
+    guard = Guard(early=early)
     while True:
         heartbeat()
         try:
@@ -183,9 +191,9 @@ def run():
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             print(f"thermal monitor unavailable: {type(exc).__name__}", flush=True)
             restore()
-            guard = Guard()
+            guard = Guard(early=early)
             time.sleep(4)
-        time.sleep(1)
+        time.sleep(0.5 if early else 1)
 
 
 if __name__ == "__main__":
@@ -193,10 +201,10 @@ if __name__ == "__main__":
         restore()
     elif sys.argv[1:] == ["--check"]:
         print(temperatures(), control(target()).read_text().strip())
-    elif not sys.argv[1:]:
+    elif sys.argv[1:] in ([], ["--shared"]):
         try:
-            run()
+            run(early=sys.argv[1:] == ["--shared"])
         finally:
             restore()
     else:
-        raise SystemExit("expected --check, --restore, or no arguments")
+        raise SystemExit("expected --check, --restore, --shared, or no arguments")

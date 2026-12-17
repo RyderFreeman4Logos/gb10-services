@@ -116,6 +116,28 @@ class ThermalTests(unittest.TestCase):
             self.g.sample(i, HOT)
         self.assertEqual(self.cpu.read_text().strip(), t.LIMIT)
 
+    def test_shared_paces_on_the_first_dual_reading_and_cools_for_six(self):
+        g = t.Guard(early=True)
+        g.sample(0, (82000, 85000))
+        self.target.assert_not_called()
+        g.sample(0.5, (83000, 83000))
+        self.assertEqual(self.cpu.read_text().strip(), t.LIMIT)
+        for i in range(1, 6):
+            g.sample(0.5 + i / 2, (78500, 79000))
+        self.assertTrue(t.LEASE.exists())
+        g.sample(3.5, (79000, 79000))
+        self.assertFalse(t.LEASE.exists())
+        self.assertEqual(self.cpu.read_text().strip(), t.NORMAL)
+
+    def test_shared_restores_on_timeout_or_lost_sensor(self):
+        for when, sample in [(20, HOT), (0.5, None)]:
+            g = t.Guard(early=True)
+            g.sample(0, (88100, 88100))
+            self.assertTrue(t.LEASE.exists())
+            g.sample(when, sample)
+            self.assertFalse(t.LEASE.exists())
+            self.assertEqual(self.cpu.read_text().strip(), t.NORMAL)
+
     def test_hysteresis(self):
         self.heat()
         for i in range(4, 6):

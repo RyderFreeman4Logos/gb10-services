@@ -149,6 +149,16 @@ The temporary budget is 20 ms of CPU time per 100 ms across the whole
 container. This slows work submitted by the CPU. GPU kernels already in
 flight may keep running. Text latency may rise while pacing is active.
 
+On the Shared GB10, install the optional
+`profile/gb10-thermal/90-shared.conf` under
+`~/.config/systemd/user/gb10-thermal.service.d/` with the matching updated
+script. Reload the user manager and restart only the thermal unit while
+the text container is idle. The `--shared` option samples every 0.5 seconds
+and starts pacing on the first pair of readings at or above 83°C. It
+restores after six readings at or below 79°C, a missing sensor or 20 seconds.
+The original per-request thermal cutoffs still apply. Remove the drop-in,
+reload and restart the monitor to restore the normal policy.
+
 The default returns after three readings with both sensors at or below
 82°C, after 20 seconds, or on loss of a sensor. Sustained heat can trigger
 another interval. These thresholds are local policy. Neither the policy nor
