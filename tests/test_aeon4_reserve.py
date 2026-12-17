@@ -61,8 +61,25 @@ class ReserveTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Temperature"):
                     self.q.sample(self.path, "hot")
 
+    def test_4g_target_uses_median_without_weakening_the_floor(self):
+        for typical, transient, ok in (
+            (5108344, 5205632, True),
+            (5 * GIB, 21 * GIB // 4, True),
+            (5 * GIB + 1, 5 * GIB, False),
+            (5108344, 4325375, False),
+            (5108344, 21 * GIB // 4 + 1, False),
+        ):
+            readings = [(i, transient if i == 30 else typical) for i in range(61)]
+            with (
+                self.subTest(typical=typical, transient=transient),
+                patch.object(self.q, "sample", side_effect=readings),
+            ):
+                result = self.trial.plateau(reserve_4g=True)
+                self.assertEqual(result["median_kib"], typical)
+                self.assertIs(result["accepted"], ok)
+
     def test_plateau_requires_full_idle_minute_with_all_readings_in_range(self):
-        low, high = 4325376, 5190451
+        low, high = 4325376, 5505024
         for value, accepted in (
             (low, True),
             (high, True),

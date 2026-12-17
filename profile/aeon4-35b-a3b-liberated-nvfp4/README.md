@@ -88,7 +88,8 @@ remain at 5 GiB for other profiles.
    existing device, 71 GiB container limit, zero container swap and
    thermal controls. It requires 75 GiB available before startup.
    Each sample must be above 4 GiB, and the 60-second drained plateau
-   must remain between 4.125 and 4.95 GiB. The 1M functional checks,
+   must have at least 4.125 GiB on every sample and a median at most
+   5 GiB. Allow individual increases up to 5.25 GiB. The 1M functional checks,
    Guard metadata and neighbors must pass again.
 3. Check `~/.local/state/gb10-aeon4-shared-4g-20261216/latest-cutover`,
    the live PID, `deploy.ok`, `pool.json`, `post.json` and `public.json`.

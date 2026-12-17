@@ -262,7 +262,7 @@ verify_upgrade() {
     local f
     sha256sum --check --strict --quiet release.sha256
     for f in "$target" "$proxyfile" "$trial" "$trialproxy" "$gate" \
-        "$runtime/systemd/user/"{"$unit","$proxy"}.d/{96-aeon4-trial,97-aeon4-maintenance}.conf; do
+        "$runtime/systemd/user/"{"$unit","$proxy"}.d/{96-aeon4-trial,97-aeon4-maintenance,98-aeon4-v035-trial,99-aeon4-v035-maintenance}.conf; do
         [[ ! -e $f && ! -L $f ]]
     done
     for f in "$unit" "$proxy" gb10-thermal.service; do sys is-active --quiet "$f"; done

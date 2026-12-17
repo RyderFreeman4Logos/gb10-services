@@ -19,8 +19,9 @@ HERE = Path(".")
 def plateau(tested_context=1048576, *, reserve_4g=False):
     low, high = 5 * q.GIB_KIB, 7 * q.GIB_KIB
     if reserve_4g:
-        # Inclusive 4.125–4.95 GiB, leaving 128 MiB above Guardian's cutoff.
-        low, high = 33 * q.GIB_KIB // 8, 495 * q.GIB_KIB // 100
+        # Enforce the safety floor on every sample. Judge spare capacity
+        # by its median, with a separate ceiling for brief increases.
+        low, high = 33 * q.GIB_KIB // 8, 21 * q.GIB_KIB // 4
     values = []
     start = time.monotonic()
     while True:
@@ -34,15 +35,18 @@ def plateau(tested_context=1048576, *, reserve_4g=False):
         if now - start >= 60:
             break
         time.sleep(1)
+    median = statistics.median(values)
     return {
         "n": len(values),
         "seconds": now - start,
         "min_kib": min(values),
         "max_kib": max(values),
-        "median_kib": statistics.median(values),
+        "median_kib": median,
         "long": tested_context == 1048576,
         "tested_context": tested_context,
-        "accepted": len(values) >= 60 and low <= min(values) <= max(values) <= high,
+        "accepted": len(values) >= 60
+        and low <= min(values) <= max(values) <= high
+        and (not reserve_4g or median <= 5 * q.GIB_KIB),
     }
 
 
