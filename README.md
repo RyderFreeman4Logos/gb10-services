@@ -19,7 +19,9 @@ starts from the 96 MTP-1 release. Use the 97 pair for the author’s dynamic
 draft schedule and a 524,288-token window. The optional 98 pair extends
 a verified 97 installation to 1,048,576. Engine sequence capacity and
 public reservation limits are separate. Keep public xhigh and Raw names
-and use the live catalog for window sizing.
+and use the live catalog for window sizing. The [99 overlay](profile/aeon4-35b-a3b-liberated-nvfp4/README.md#shared-1m-with-a-4-gib-guardian-threshold)
+adds a host-specific 4 GiB Guardian policy and a 16,384-token initial
+decode reservation for multiple long inputs.
 
 For the 0.33 to 0.35 AEON4 engine update use the profile's
 `cutover.sh --upgrade-035` mode. Keep both 95 drop-ins and the old verifier
@@ -176,8 +178,9 @@ analysis also check the sampling duration and the independent freeze log.
 
 ### Integrated Guardian
 `llm-guard-proxy` owns the only automatic low-memory recovery path. The GB10
-profile samples `MemAvailable` every three seconds and sheds only the registered
-`aeon-text` Docker cgroup below 5 GiB. The 5 GiB threshold is intentionally
+base profile samples `MemAvailable` every three seconds and sheds only the registered
+`aeon-text` Docker cgroup at or below 5 GiB. The 99 overlay specifically requires a
+verified 4 GiB threshold. The base 5 GiB threshold is intentionally
 earlier than the retired 2 GiB policy because the 2026-07-16 incident included
 a 7.4 GiB allocation spike. The emergency path releases a touched 64 MiB reserve
 before writing directly to a pre-opened `cgroup.kill` descriptor; it does not

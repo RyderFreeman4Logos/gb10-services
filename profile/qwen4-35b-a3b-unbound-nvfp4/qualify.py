@@ -10,6 +10,8 @@ import subprocess
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 MODEL = "nokeepai/Qwen4-35B-A3B-Unbound"
@@ -18,6 +20,17 @@ GUARD = "http://100.105.4.92:18009"
 BRIDGE = "http://100.105.4.92:18010"
 CONTEXT = 1048576
 GIB_KIB = 1024**2
+_SHARED_4G = ContextVar("shared_4g_reserve", default=False)
+
+
+@contextmanager
+def shared_4g_reserve():
+    """Allow less than 5 GiB only in the explicit shared trial above 4 GiB."""
+    token = _SHARED_4G.set(True)
+    try:
+        yield
+    finally:
+        _SHARED_4G.reset(token)
 
 
 def api(path, body=None, timeout=10):
@@ -59,7 +72,11 @@ def sample(path, phase):
     free, soc, gpu = host()
     with (path / "memory.tsv").open("a") as dst:
         print(time.time(), phase, free, soc, gpu, sep="\t", file=dst)
-    if free < 5 * GIB_KIB:
+    if _SHARED_4G.get():
+        # Guardian's stop threshold includes equality.
+        if free <= 4 * GIB_KIB:
+            raise RuntimeError("Available memory at or below 4 GiB")
+    elif free < 5 * GIB_KIB:
         raise RuntimeError("Less than 5 GiB available")
     if max(soc, gpu) >= 93000 or min(soc, gpu) >= 91000:
         raise RuntimeError("Temperature guard reached")

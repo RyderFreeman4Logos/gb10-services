@@ -65,6 +65,56 @@ cards can keep their original 524,288 history threshold. Output stays
 capped at 393,216 including up to 262,144 thinking tokens. Input length
 can reduce both limits.
 
+### Shared 1M with a 4 GiB Guardian threshold
+
+Use the 99 pair only on this GB10 with an accepted 98 installation.
+The 98 files and runtime remain the rollback point. A 4 GiB threshold
+leaves less room to absorb sudden host allocations. The active Guardian
+sheds the registered text cgroup at or below 4 GiB. The base templates
+remain at 5 GiB for other profiles.
+
+1. Verify the text cgroup, both neighboring services, engine traffic and
+   all Guard endpoints. Wait for request and restart queues to drain.
+   Change only `[guardian].mem_threshold_gib` from 5 to 4 in the local
+   Guard configuration, preserving the original securely for rollback.
+   The unit takes a systemd credential snapshot at startup. Restart
+   only the drained Guard, then verify all seven listeners, its cgroup
+   binding and the loaded credential with `python3 -I shared_guard.py check`.
+   Never change the running configuration by editing the credential copy.
+2. Stage a new bundle. Run `bash cutover.sh --shared-4g --preflight`
+   then `bash cutover.sh --shared-4g --deploy` from that directory.
+   This mode requires the prior 0.521 installation with a measured
+   1,320,192-token bridge pool. It tries 0.537 once, retaining the
+   existing device, 71 GiB container limit, zero container swap and
+   thermal controls. It requires 75 GiB available before startup.
+   Each sample must be above 4 GiB, and the 60-second drained plateau
+   must remain between 4.125 and 4.95 GiB. The 1M functional checks,
+   Guard metadata and neighbors must pass again.
+3. Check `~/.local/state/gb10-aeon4-shared-4g-20261216/latest-cutover`,
+   the live PID, `deploy.ok`, `pool.json`, `post.json` and `public.json`.
+   Require at least 1,359,360 admission tokens after the 10% reserve,
+   2,304-token blocks, 8 active bridge slots and 32 engine sequences.
+   The opt-in `--decode-reserve 16384` charges measured inputs for the
+   first 16,384 output tokens plus rounding and two blocks per stream.
+   Smaller client limits cost less. Unknown inputs retain their full
+   charge. Budget, sampling, xhigh, Raw and compaction stay unchanged.
+
+For independent inputs after templating, the minimum new pool admits
+six 200,000-token, five 250,000-token or four 300,000-token xhigh
+requests initially. Long simultaneous generations may still need
+preemption or recomputation. These are admission calculations only.
+
+On failure, check for `rollback.ok` and verify the 98 service and
+its original bridge. A deferred rollback requires investigation.
+For a later deliberate rollback, drain requests, enter maintenance,
+remove only the owned 99 overlay pair and restore the 98 runtime.
+The 98 or 97 engine needs at least 74 GiB available before restart.
+Restore the 5 GiB Guardian policy only after the previous profile is
+stable with more than 5 GiB plus its 64 MiB reserve. Drain and restart
+Guard again, then check the credential, listeners and binding.
+Never remove a lower numbered pair based on the stale header in the
+first 98 release.
+
 ## Previous MTP-1 engine update
 
 The [author's vLLM 0.35.0 release](https://github.com/AEON-7/vllm-ultimate-dgx-spark/blob/b11042538aaf1bf9c5118ceeaedb003a27aaf201/README.md)

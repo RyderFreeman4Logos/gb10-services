@@ -32,13 +32,19 @@ case $cmd in
             touch "$HOME/promoted"
             exit 21
           fi
-          find "$HOME" -name '9[5678]-*conf';;
+          find "$HOME" -name '9[56789]-*conf';;
         *InvocationID*)
           if [[ $3 == inkling* && -e "$HOME/bridge-read" ]]; then rm "$HOME/bridge-read";exit 19;fi
           if [[ $3 == vllm-aeon* ]]; then
           if [[ -f "$HOME/reject-read" ]];then rm "$HOME/reject-read";exit 18;fi
            if [[ "$MODE" == tune && -s "$HOME/prior" && -s "$HOME/id" ]]; then cat "$HOME/prior";rm "$HOME/prior";else cat "$HOME/id" || :;fi; else echo 123; fi;;
-        *ActiveState*) cat "$HOME/unit";;
+        *ActiveState*)
+          if [[ $TRIAL_FLAG == --shared-4g && $3 == vllm-aeon* && $(wc -l < "$HOME/life") == 2 && ! -e $HOME/activating ]]; then
+            touch "$HOME/activating"
+            echo activating
+          else
+            cat "$HOME/unit"
+          fi;;
       esac
     fi;;
   sleep|ss) :;;
@@ -49,6 +55,11 @@ case $cmd in
         [[ $checks == *"vllm-aeon-ultimate-uncensored-nvfp4.service.d/96-aeon4-v035.conf"* ]] || exit 38
         [[ $checks == *"inkling-text-compat.service.d/96-aeon4-v035.conf"* ]] || exit 39
         touch "$HOME/checked-mtp"
+      fi
+      if [[ $TRIAL_FLAG == --shared-4g && $checks == *"/aeon4-shared-1m/inkling_bridge.py"* ]]; then
+        [[ $checks == *"5298612935fcfada0e1dce98c2dfd63b1768ef295c26991bd4e0ccb2cfcdf1b0  $HOME/.local/lib/aeon4-shared-1m/inkling_bridge.py"* ]] || exit 40
+        touch "$HOME/checked-base-bridge"
+        if [[ $MODE == bad-bridge ]]; then exit 40; fi
       fi
     fi;;
   awk) if [[ ${!#} != /proc/meminfo ]]; then exec /usr/bin/awk "$@"; fi;;
@@ -82,6 +93,7 @@ case $cmd in
             echo guard >> "$HOME/guard-reads"
             if [[ $(wc -l < "$HOME/guard-reads") -le 2 ]]; then
               context=$SHARED_CONTEXT
+              if [[ $TRIAL_FLAG == --shared-4g ]]; then context=524288; fi
             else
               touch "$HOME/refreshed"
             fi
@@ -100,6 +112,18 @@ case $cmd in
       echo "${!#}" >> "$HOME/stages"
     fi
     case $* in
+      *shared_guard.py*)
+        [[ $TRIAL_FLAG == --shared-4g && $* == "-I "*"shared_guard.py check" ]] || exit 41
+        phase=preflight
+        if [[ -s "$HOME/stages" ]]; then phase=$(tail -n1 "$HOME/stages"); fi
+        echo "$phase" >>"$HOME/guard-checks"
+        if [[ $MODE == wrong-guardian || $MODE == "guardian-drift-$phase" ]]; then exit 42; fi;;
+      *" -c "*"startup"*)
+        if [[ $TRIAL_FLAG == --shared-4g ]]; then
+          [[ $* == *"qualify.shared_4g_reserve()"* && ${!#} == 1 ]] || exit 43
+          touch "$HOME/sampled-startup"
+          if [[ $MODE == unsafe-startup ]]; then exit 43; fi
+        fi;;
       *"$BASE_LIB/verify_scope.py"*--check*)
         if [[ $SHARED == 1 && $(wc -l < "$HOME/life") == 4 ]]; then
           ! compgen -G "$HOME/.config/systemd/user/*/$OVERLAY" >/dev/null || exit 37
@@ -109,7 +133,13 @@ case $cmd in
       *patch_responses*) [[ $UPGRADE == 0 ]] || exit 32; echo patched > "${!#}";;
       *verify_artifacts*) if [[ "$MODE" == bad-snapshot ]]; then exit 8; fi; echo '{"ok":true,"files":34,"shards":15}';;
       *accept.py\ --shared\ pool) echo '{"pool_tokens":921600,"block_size":2304}';;
-      *accept.py\ --shared-1m\ pool) echo '{"ok":true,"context":1048576,"pool_tokens":1138176,"block_size":2304}';;
+      *accept.py\ --shared-1m\ pool)
+        pool=1138176
+        if [[ $TRIAL_FLAG == --shared-4g ]]; then
+          pool=1359360
+          if [[ $MODE == insufficient-pool ]]; then pool=1357056; fi
+        fi
+        echo '{"ok":true,"context":1048576,"pool_tokens":'$pool',"block_size":2304}';;
       *accept.py\ pool) echo '{"pool_tokens":1500000,"block_size":256}';;
       *accept.py\ public|*accept.py\ --shared\ public|*accept.py\ --shared-1m\ public)
         ! compgen -G "$HOME/.config/systemd/user/*/$OVERLAY" >/dev/null || exit 20
@@ -123,9 +153,9 @@ case $cmd in
       *qualify.drained*) if grep -q failed "$HOME/unit";then exit 1;fi;;
       *check-quality.py*)
         if [[ $SHARED == 1 ]]; then [[ $* == *" $SHARED_CONTEXT --timeout "* ]] || exit 34; fi;;
-      *trial.py|*trial.py\ --engine-upgrade|*trial.py\ --shared|*trial.py\ --shared-1m)
+      *trial.py|*trial.py\ --engine-upgrade|*trial.py\ --shared|*trial.py\ --shared-1m|*trial.py\ --shared-4g)
         if [[ $SHARED == 1 ]]; then
-          [[ $* == *"trial.py $SHARED_FLAG" ]] || exit 35
+          [[ $* == *"trial.py $TRIAL_FLAG" ]] || exit 35
         elif [[ $UPGRADE == 1 ]]; then
           [[ $* == *--engine-upgrade* ]] || exit 31
         fi
@@ -158,13 +188,22 @@ esac
 """
 
 
-def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
+def run(
+    mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False, shared_4g=False
+):
+    shared_1m = shared_1m or shared_4g
     shared = shared or shared_1m
     upgrade = upgrade or shared
     shared_flag = "--shared-1m" if shared_1m else "--shared"
+    trial_flag = "--shared-4g" if shared_4g else shared_flag
     shared_context = 1048576 if shared_1m else 524288
+    base_context = 524288 if shared_1m and not shared_4g else 1048576
+    base_lib = "aeon4-shared" if shared_1m else "aeon4-v035"
     overlay = "95-aeon4.conf"
-    if shared_1m:
+    if shared_4g:
+        overlay = "99-aeon4-shared-4g.conf"
+        base_lib = "aeon4-shared-1m"
+    elif shared_1m:
         overlay = "98-aeon4-shared-1m.conf"
     elif upgrade:
         overlay = "97-aeon4-shared.conf" if shared else "96-aeon4-v035.conf"
@@ -257,8 +296,8 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
         rollback_files = []
         prior_links = []
         if upgrade:
-            flags.append(shared_flag if shared else "--upgrade-035")
-            phase = shared_flag[2:] if shared else "upgrade"
+            flags.append(trial_flag if shared else "--upgrade-035")
+            phase = trial_flag[2:] if shared else "upgrade"
             state = f".local/state/gb10-aeon4-{phase}-20261216"
             (home / ".cache/gb10-aeon4-ple-143463c67b3b").mkdir(parents=True)
             for name in ("inkling-text-compat", "vllm-aeon-ultimate-uncensored-nvfp4"):
@@ -310,20 +349,36 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                             (home / "release" / name).read_text(),
                         )
                     )
+            prior_rollouts = []
             if shared_1m:
+                prior_rollouts.append(("97", "aeon4-shared", 524288, "0.52", 1133568))
+            if shared_4g:
+                prior_rollouts.append(
+                    ("98", "aeon4-shared-1m", 1048576, "0.521", 1320192)
+                )
+            for number, lib, context, util, pool in prior_rollouts:
                 # The previous rollout published the actual receipt files as
                 # hardlinks. An identical copy cannot establish ownership.
-                prior = home / ".local/state/gb10-aeon4-shared-20261216"
+                prior = home / f".local/state/gb10-{lib}-20261216"
                 root = prior / "cutover.ABCDEFGH"
+                is_base = lib == base_lib
                 write(prior / "latest-cutover", str(root) + "\n")
-                write(root / "deploy.ok", "" if mode == "missing-deploy" else "ok")
-                pool = 921600 if mode == "small-pool" else 1133568
+                write(
+                    root / "deploy.ok",
+                    "" if is_base and mode == "missing-deploy" else "ok",
+                )
+                if is_base and mode == "small-pool":
+                    pool = 921600
+                if is_base and mode == "changed-base-pool":
+                    pool -= 2304
+                if is_base and mode == "changed-base-util":
+                    util = "0.522"
                 write(
                     root / "probe-1/pool.json",
                     json.dumps(
                         {
                             "ok": True,
-                            "context": 524288,
+                            "context": context,
                             "block_size": 2304,
                             "pool_tokens": pool,
                         }
@@ -332,21 +387,29 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                 write(
                     root / "probe-1/plateau.json",
                     json.dumps(
-                        {"accepted": mode != "bad-plateau", "tested_context": 524288}
+                        {
+                            "accepted": not (is_base and mode == "bad-plateau"),
+                            "tested_context": context,
+                        }
                     ),
                 )
                 engine = (home / "release/97-aeon4-shared.conf.in").read_text()
                 bridge = (home / "release/95-aeon4-bridge.conf.in").read_text()
                 prior_engine = write(
                     root / "accepted.conf",
-                    engine.replace("@UTIL@", "0.52").replace("@RESTART@", "on-failure"),
+                    engine.replace("@UTIL@", util)
+                    .replace("@RESTART@", "on-failure")
+                    .replace("--max-model-len 524288", f"--max-model-len {context}")
+                    .replace(
+                        "/aeon4-shared/verify_scope.py", f"/{lib}/verify_scope.py"
+                    ),
                 )
                 prior_bridge = write(
                     root / "bridge.conf",
-                    bridge.replace("aeon4-liberated", "aeon4-shared")
+                    bridge.replace("aeon4-liberated", lib)
                     .replace("@POOL@", str(pool))
                     .replace("@BLOCK@", "2304")
-                    .replace("1048576", "524288"),
+                    .replace("1048576", str(context)),
                 )
                 for name, receipt in (
                     ("vllm-aeon-ultimate-uncensored-nvfp4", prior_engine),
@@ -354,21 +417,24 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                 ):
                     path = (
                         home
-                        / f".config/systemd/user/{name}.service.d/97-aeon4-shared.conf"
+                        / f".config/systemd/user/{name}.service.d/{number}-{lib}.conf"
                     )
-                    if mode == "detached-bridge" and receipt == prior_bridge:
+                    if (
+                        is_base
+                        and mode == "detached-bridge"
+                        and receipt == prior_bridge
+                    ):
                         write(path, receipt.read_text())
                     else:
                         path.hardlink_to(receipt)
                         prior_links.append((path, receipt))
                     rollback_files.append(path)
                 for name in ("verify_scope.py", "inkling_bridge.py"):
-                    rollback_files.append(
-                        write(
-                            ".local/lib/aeon4-shared/" + name,
-                            (home / ".local/lib/aeon4-v035" / name).read_text(),
-                        )
-                    )
+                    data = (home / ".local/lib/aeon4-v035" / name).read_text()
+                    if shared_4g and name == "inkling_bridge.py":
+                        # The earlier bridge predates the explicit decode reserve.
+                        data = "# original bridge without --decode-reserve\n"
+                    rollback_files.append(write(home / ".local/lib" / lib / name, data))
             if mode.startswith("resume"):
                 flags.append("--resume-from-38")
                 root = state + "/cutover.abcdefgh"
@@ -413,9 +479,10 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                 "UPGRADE": str(int(upgrade)),
                 "SHARED": str(int(shared)),
                 "SHARED_FLAG": shared_flag,
+                "TRIAL_FLAG": trial_flag,
                 "SHARED_CONTEXT": str(shared_context),
-                "BASE_CONTEXT": "524288" if shared_1m else "1048576",
-                "BASE_LIB": "aeon4-shared" if shared_1m else "aeon4-v035",
+                "BASE_CONTEXT": str(base_context),
+                "BASE_LIB": base_lib,
                 "OVERLAY": overlay,
                 "XDG_RUNTIME_DIR": t + "/run",
                 "PATH": t + "/bin",
@@ -474,6 +541,15 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
             if shared_1m and calls:
                 good = good and (home / "checked-mtp").exists()
                 good = good and not (home / "retuned").exists()
+            if shared_4g and calls:
+                good = good and (home / "checked-base-bridge").exists()
+                good = good and (home / "sampled-startup").exists()
+                phases = (home / "guard-checks").read_text().splitlines()
+                good = good and phases[0] == "preflight"
+                if mode == "success":
+                    good = good and phases[-2:] == ["post", "public"]
+                if mode.startswith("guardian-drift-"):
+                    good = good and phases[-1] == mode.removeprefix("guardian-drift-")
             if shared and mode == "promotion-fail":
                 good = good and (home / "promoted").exists()
             if shared and mode == "public-fail":
@@ -489,6 +565,8 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                     util = "0.52"
                 pool = 1138176 if shared_1m else 921600
                 lib = "aeon4-shared-1m" if shared_1m else "aeon4-shared"
+                if shared_4g:
+                    util, pool, lib = "0.537", 1359360, "aeon4-shared-4g"
                 stages = ["pool", "sample", "post"] * (len(calls) // 2) + ["public"]
                 good = (
                     (home / "stages").read_text().splitlines() == stages
@@ -497,6 +575,7 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                     and "Restart=on-failure" in engine
                     and engine.count(f"{lib}/verify_scope.py") == 2
                     and f"{lib}/inkling_bridge.py" in bridge
+                    and ("--decode-reserve 16384" in bridge) == shared_4g
                     and f"--pool-tokens {pool} --block-size 2304 --context-length {shared_context}"
                     in bridge
                 )
@@ -517,6 +596,28 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_shared_4g_preserves_one_million_context_and_prior_bridge(self):
+        for mode, evidence, starts in (
+            ("success", "deploy.ok", 1),
+            ("wrong-guardian", "rejected", 0),
+            ("wrong-base", "rejected", 0),
+            ("changed-base-pool", "rejected", 0),
+            ("changed-base-util", "rejected", 0),
+            ("bad-bridge", "rejected", 0),
+            ("bad-plateau", "rejected", 0),
+            ("detached-bridge", "rejected", 0),
+            ("unsafe-startup", "rollback.ok", 2),
+            ("insufficient-pool", "rollback.ok", 2),
+            ("failed-plateau", "rollback.ok", 2),
+            ("short-recall", "rollback.ok", 2),
+            ("guardian-drift-post", "rollback.ok", 2),
+            ("guardian-drift-public", "rollback.ok", 2),
+            ("public-fail", "rollback.ok", 2),
+            ("promotion-fail", "rollback.ok", 2),
+        ):
+            with self.subTest(mode=mode):
+                run(mode, evidence, ["stop", "start"] * starts, shared_4g=True)
+
     def test_shared_1m_preserves_promoted_shared_pair(self):
         for mode, evidence, starts in (
             ("success", "deploy.ok", 1),

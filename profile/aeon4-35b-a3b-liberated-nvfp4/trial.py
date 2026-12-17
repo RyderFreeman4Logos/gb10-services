@@ -16,13 +16,20 @@ ROOT = Path(__file__).resolve().parent
 HERE = Path(".")
 
 
-def plateau(tested_context=1048576):
+def plateau(tested_context=1048576, *, reserve_4g=False):
+    low, high = 5 * q.GIB_KIB, 7 * q.GIB_KIB
+    if reserve_4g:
+        # Inclusive 4.125–4.95 GiB, leaving 128 MiB above Guardian's cutoff.
+        low, high = 33 * q.GIB_KIB // 8, 495 * q.GIB_KIB // 100
     values = []
     start = time.monotonic()
     while True:
         if not q.drained():
             raise RuntimeError("Unexpected traffic during private trial")
         now, free = q.sample(HERE, "plateau")
+        if reserve_4g and not values:
+            # Count the full minute from the first idle memory observation.
+            start = now
         values.append(free)
         if now - start >= 60:
             break
@@ -35,8 +42,7 @@ def plateau(tested_context=1048576):
         "median_kib": statistics.median(values),
         "long": tested_context == 1048576,
         "tested_context": tested_context,
-        "accepted": len(values) >= 60
-        and 5 * q.GIB_KIB <= min(values) <= max(values) <= 7 * q.GIB_KIB,
+        "accepted": len(values) >= 60 and low <= min(values) <= max(values) <= high,
     }
 
 
@@ -59,7 +65,15 @@ def check(command, *options):
 
 
 def main():
-    full = sys.argv[1:] == ["--shared-1m"]
+    if sys.argv[1:] == ["--shared-4g"]:
+        with q.shared_4g_reserve():
+            run(reserve_4g=True)
+    else:
+        run()
+
+
+def run(*, reserve_4g=False):
+    full = reserve_4g or sys.argv[1:] == ["--shared-1m"]
     shared = full or sys.argv[1:] == ["--shared"]
     upgrading = shared or sys.argv[1:] == ["--engine-upgrade"]
     q.MODEL = bridge.AEON4
@@ -69,6 +83,8 @@ def main():
     meta = json.loads(Path("pool.json").read_text())
     if not meta["ok"]:
         raise RuntimeError("Missing capacity evidence")
+    if reserve_4g and (meta["pool_tokens"] < 1359360 or meta["block_size"] != 2304):
+        raise RuntimeError("Expected at least 590 shared KV blocks of 2304 tokens")
     for _ in range(2):
         q.probe(HERE, 8192)
     port = 38010
@@ -84,6 +100,7 @@ def main():
         None,
         meta["pool_tokens"],
         meta["block_size"],
+        **({"decode_reserve": 16384} if reserve_4g else {}),
     ) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -122,7 +139,7 @@ def main():
         probes = (q.CONTEXT,)
     for n in probes:
         long_context.probe(n)
-    result = plateau(n)
+    result = plateau(n, reserve_4g=reserve_4g)
     q.record(HERE, phase="plateau", **result)
     Path("plateau.json").write_text(json.dumps(result))
     q.record(HERE, phase="neighbors-after", **q.neighbors())

@@ -105,9 +105,10 @@ RESPONSE_FIELDS = {"input", "instructions", "tools", "tool_choice", "parallel_to
 RAW_SAMPLING = set(QUALITY_SAMPLING) | {"seed", "stop", "stop_token_ids", "logit_bias"}
 
 
-# AEON4 allocates KV pages as decoding advances. Reserve up to 64K
-# initial output tokens per prompt in addition to the block safety margin.
+# AEON4 allocates KV pages as decoding advances. These initial reservations
+# are independent of the generation and thinking limits.
 DECODE_RESERVE = 65_536
+SHARED_1M_DECODE_RESERVE = 16_384
 ADMISSION_SECONDS = 180
 
 
@@ -171,17 +172,26 @@ class AdmissionGate:
 
 
 class Reservations(AdmissionGate):
-    def __init__(self, capacity, block=BLOCK, *, paged=False):
+    def __init__(self, capacity, block=BLOCK, *, paged=False, context_length=None,
+                 decode_reserve=DECODE_RESERVE):
+        if type(decode_reserve) is not int or decode_reserve not in (DECODE_RESERVE, SHARED_1M_DECODE_RESERVE):
+            raise ValueError("Unsupported decode reserve")
+        if decode_reserve == SHARED_1M_DECODE_RESERVE and not (
+            paged and type(context_length) is int and context_length == 1_048_576
+            and block == 2304 and capacity >= 1_359_360
+        ):
+            raise ValueError("16384 requires the AEON4 1M profile with 2304-token blocks and a pool of at least 1359360")
         super().__init__(capacity, 8, "The shared text KV pool is busy.", 10 if paged else 0)
         self.block = block
         self.paged = paged
+        self.decode_reserve = decode_reserve
 
     def acquire(self, tokens, output=0, deadline=0, check=lambda: None):
         positive_limit(tokens, "reservation")
         if self.paged:
             # Only subtract a normalized output limit paired with a measured
             # prompt. Unknown legacy inputs keep their full-window charge.
-            tokens -= max(0, output - DECODE_RESERVE)
+            tokens -= max(0, output - self.decode_reserve)
         weight = ((tokens + self.block - 1) // self.block + 2) * self.block
         return self.take(weight, deadline, check)
 
@@ -1222,7 +1232,7 @@ class AEON4HTTPServer(ThreadingHTTPServer):
 
 def make_server(host, port, backend_host, backend_port, timeout_seconds, backend_kind="sglang",
                 context_length=QWEN4_CONTEXT, maintenance_file=None, pool_tokens=None, block_size=BLOCK,
-                *, guard_maintenance_lock=False):
+                *, guard_maintenance_lock=False, decode_reserve=DECODE_RESERVE):
     aeon = backend_kind == "aeon4"
     if aeon:
         if type(block_size) is not int or not 0 < block_size <= context_length:
@@ -1233,12 +1243,14 @@ def make_server(host, port, backend_host, backend_port, timeout_seconds, backend
         backend_kind = "qwen4"
     elif pool_tokens is not None or block_size != BLOCK:
         raise ValueError("KV budget override is reserved for the AEON4 profile")
+    reservations = Reservations(pool_tokens if aeon else POOL_BUDGET, block_size, paged=aeon,
+                                context_length=context_length, decode_reserve=decode_reserve)
     server_type = AEON4HTTPServer if aeon else ThreadingHTTPServer
     server = server_type((host, port), BridgeHandler)
     # At most ten loaded bodies. Extra AEON4 callers wait before upload.
     server.ingress = AdmissionGate(10, 10, "Text ingress is busy.", 8 if aeon else 0)
     server.engine_model = AEON4 if aeon else QWEN4 if backend_kind == "qwen4" else CANONICAL
-    server.reservations = Reservations(pool_tokens if aeon else POOL_BUDGET, block_size, paged=aeon)
+    server.reservations = reservations
     server.backend_host = backend_host
     server.backend_port = backend_port
     server.backend_timeout = timeout_seconds
@@ -1258,6 +1270,9 @@ def main():
     parser.add_argument("--backend-kind", choices=("sglang", "tensorfold", "qwen4", "aeon4"), default="sglang")
     parser.add_argument("--block-size", type=int, default=BLOCK, help="AEON4 observed KV block size")
     parser.add_argument("--pool-tokens", type=int, help="AEON4 shared KV admission token cap")
+    parser.add_argument("--decode-reserve", type=int, default=DECODE_RESERVE,
+                        choices=(DECODE_RESERVE, SHARED_1M_DECODE_RESERVE),
+                        help="Initial output reservation per measured AEON4 prompt (default 65536)")
     parser.add_argument("--context-length", type=int, default=QWEN4_CONTEXT, help="Qwen4 model context limit")
     parser.add_argument("--maintenance-file", help="Absolute path to the temporary, private /v1/models snapshot")
     parser.add_argument("--guard-maintenance-lock", action="store_true",
@@ -1272,7 +1287,7 @@ def main():
         parser.error("--maintenance-file must be an absolute path")
     with make_server(args.host, args.port, args.backend_host, args.backend_port, args.timeout,
                      args.backend_kind, args.context_length, args.maintenance_file, args.pool_tokens, args.block_size,
-                     guard_maintenance_lock=args.guard_maintenance_lock) as server:
+                     guard_maintenance_lock=args.guard_maintenance_lock, decode_reserve=args.decode_reserve) as server:
         server.serve_forever()
 
 
