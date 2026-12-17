@@ -321,12 +321,19 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                 write(
                     root / "probe-1/pool.json",
                     json.dumps(
-                        {"ok": True, "context": 524288, "block_size": 2304, "pool_tokens": pool}
+                        {
+                            "ok": True,
+                            "context": 524288,
+                            "block_size": 2304,
+                            "pool_tokens": pool,
+                        }
                     ),
                 )
                 write(
                     root / "probe-1/plateau.json",
-                    json.dumps({"accepted": mode != "bad-plateau", "tested_context": 524288}),
+                    json.dumps(
+                        {"accepted": mode != "bad-plateau", "tested_context": 524288}
+                    ),
                 )
                 engine = (home / "release/97-aeon4-shared.conf.in").read_text()
                 bridge = (home / "release/95-aeon4-bridge.conf.in").read_text()
@@ -345,7 +352,10 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                     ("vllm-aeon-ultimate-uncensored-nvfp4", prior_engine),
                     ("inkling-text-compat", prior_bridge),
                 ):
-                    path = home / f".config/systemd/user/{name}.service.d/97-aeon4-shared.conf"
+                    path = (
+                        home
+                        / f".config/systemd/user/{name}.service.d/97-aeon4-shared.conf"
+                    )
                     if mode == "detached-bridge" and receipt == prior_bridge:
                         write(path, receipt.read_text())
                     else:
@@ -371,10 +381,19 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                 write(seed + "/cid", "e" * 64 + "\n" if mode == "resume" else "b" * 64)
                 write(seed + "/files.sha256")
                 template = (home / "release/96-aeon4-v035.conf.in").read_text()
-                write(root + "/probe-2/candidate.conf", template.replace("@KV_BYTES@", "40802189312"))
+                write(
+                    root + "/probe-2/candidate.conf",
+                    template.replace("@KV_BYTES@", "40802189312"),
+                )
                 write(root + "/probe-2/memory.tsv", "12 startup 8100000 56000 56000")
-                write(root + "/probe-2/post.json", '{"ok":true,"context":1048576,"prefix_caching":true}')
-                write(root + "/probe-2/plateau.json", '{"accepted":false,"long":false,"tested_context":262144,"min_kib":8500000}')
+                write(
+                    root + "/probe-2/post.json",
+                    '{"ok":true,"context":1048576,"prefix_caching":true}',
+                )
+                write(
+                    root + "/probe-2/plateau.json",
+                    '{"accepted":false,"long":false,"tested_context":262144,"min_kib":8500000}',
+                )
             if mode == "collision":
                 write(
                     f".config/systemd/user/inkling-text-compat.service.d/{overlay}",
@@ -429,9 +448,16 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
             elif mode == "resume":
                 good = good and "kv_bytes=42144366592" in p.stdout.decode()
             elif mode == "late-collision":
-                conflict = home / f".config/systemd/user/inkling-text-compat.service.d/{overlay}"
+                conflict = (
+                    home
+                    / f".config/systemd/user/inkling-text-compat.service.d/{overlay}"
+                )
                 good = good and conflict.read_text().strip() == "external"
-            elif exp == "rejected" or mode in ("bad-protocol", "wrong-base", "extra-draft-file"):
+            elif exp == "rejected" or mode in (
+                "bad-protocol",
+                "wrong-base",
+                "extra-draft-file",
+            ):
                 good = (
                     p.returncode != 0
                     and actual == []
@@ -454,7 +480,9 @@ def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
                 good = good and (home / "refreshed").exists()
             if shared and exp == "deploy.ok" and calls and good:
                 units = home / ".config/systemd/user"
-                engine = (units / "vllm-aeon-ultimate-uncensored-nvfp4.service.d" / overlay).read_text()
+                engine = (
+                    units / "vllm-aeon-ultimate-uncensored-nvfp4.service.d" / overlay
+                ).read_text()
                 bridge = (units / "inkling-text-compat.service.d" / overlay).read_text()
                 util = "0.51" if mode == "tune" else "0.50"
                 if shared_1m:
