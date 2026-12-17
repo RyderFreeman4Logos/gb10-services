@@ -190,15 +190,190 @@ class StageTests(unittest.TestCase):
             }
         self.fail("unexpected endpoint")
 
-    def invoke(self, stage, ok=True):
+    def invoke(self, stage, ok=True, *, shared=False, shared_1m=False):
         out = io.StringIO()
+        args = ["--shared"] if shared else []
+        if shared_1m:
+            args.append("--shared-1m")
         with redirect_stdout(out):
-            code = accept.main([stage])
+            code = accept.main([*args, stage])
         self.assertEqual(len(out.getvalue().splitlines()), 1)
         reply = json.loads(out.getvalue())
         self.assertEqual(code, 0 if ok else 1, reply)
         self.assertIs(reply["ok"], ok, reply)
         return reply
+
+    def use_shared(self, context=524288):
+        self.config = metrics(block_size=2304)
+        self.counts.update(draft_tokens=90, accepted_tokens=40)
+        self.rows[30001][0]["max_model_len"] = context
+        for port in accept.PORTS:
+            for row in self.rows[port]:
+                if row["id"] in accept.TEXT | accept.RESERVED:
+                    row.update(max_model_len=context, context_length=context)
+
+    def test_shared_pool_block_and_context(self):
+        self.invoke("pool", shared=True, ok=False)
+        self.use_shared()
+        self.invoke("pool", ok=False)
+        self.config = metrics()
+        self.assertEqual(
+            self.invoke("pool", shared=True, ok=False)["error"], "shared_block_size"
+        )
+        minimum = (228 + 3) * 2304
+        threshold = (minimum * 10 + 8) // 9
+        self.config = metrics(block_size=2304, kv_cache_size_tokens=threshold)
+        cap = self.invoke("pool", shared=True)
+        self.assertEqual(cap["context"], 524288)
+        self.assertEqual(cap["minimum_tokens"], minimum)
+        self.assertEqual(cap["pool_tokens"], minimum)
+        self.config = metrics(block_size=2304, kv_cache_size_tokens=threshold - 1)
+        self.assertEqual(
+            self.invoke("pool", shared=True, ok=False)["error"],
+            "insufficient_kv_capacity",
+        )
+
+    def test_shared_1m_pool_uses_full_reservation(self):
+        self.assertEqual(
+            self.invoke("pool", shared_1m=True, ok=False)["error"], "shared_block_size"
+        )
+        self.use_shared()
+        self.invoke("pool", shared_1m=True, ok=False)
+        self.use_shared(1048576)
+        self.invoke("pool", shared=True, shared_1m=True, ok=False)
+        minimum = (456 + 3) * 2304
+        threshold = (minimum * 10 + 8) // 9
+        self.config = metrics(block_size=2304, kv_cache_size_tokens=threshold)
+        cap = self.invoke("pool", shared_1m=True)
+        self.assertEqual(cap["context"], 1048576)
+        self.assertEqual(cap["minimum_tokens"], minimum)
+        self.assertEqual(cap["pool_tokens"], minimum)
+        self.config = metrics(block_size=2304, kv_cache_size_tokens=threshold - 1)
+        self.assertEqual(
+            self.invoke("pool", shared_1m=True, ok=False)["error"],
+            "insufficient_kv_capacity",
+        )
+
+    def test_shared_1m_rejects_mtp_baseline_and_requires_draft_progress(self):
+        self.config = metrics(block_size=2304)
+        self.invoke("sample")
+        self.use_shared(1048576)
+        self.assertEqual(
+            self.invoke("post", shared_1m=True, ok=False)["error"], "changed_shared"
+        )
+        before = self.invoke("sample", shared_1m=True)["counts"]
+        self.counts = {key: value * 2 for key, value in before.items()}
+        self.assertEqual(self.invoke("post", shared_1m=True)["delta"], before)
+        self.invoke("post", ok=False)
+        for change in (
+            {"draft_tokens": 120, "accepted_tokens": 50},
+            {"draft_tokens": 271},
+            {"accepted_tokens": 40},
+            {"hits": 5000},
+        ):
+            with self.subTest(change=change), patch.dict(self.counts, change):
+                self.invoke("post", shared_1m=True, ok=False)
+
+    def test_shared_1m_guard_only_retries_matching_512k_catalog(self):
+        self.use_shared(1048576)
+        stale = {"max_model_len": 524288, "context_length": 524288}
+        with patch.dict(self.rows[18010][0], stale):
+            self.invoke("public", shared_1m=True, ok=False)
+        card = next(r for r in self.rows[18009] if r["id"] == accept.ROOT)
+        with patch.dict(card, stale, root=accept.PREVIOUS):
+            self.invoke("public", shared_1m=True, ok=False)
+        self.sleep.assert_not_called()
+        with (
+            patch.dict(card, stale),
+            patch.object(accept.time, "monotonic", side_effect=[0, 76]),
+        ):
+            self.assertEqual(
+                self.invoke("public", shared_1m=True, ok=False)["error"],
+                "context_18009",
+            )
+        card.update(stale)
+        self.sleep.side_effect = lambda _: card.update(
+            max_model_len=1048576, context_length=1048576
+        )
+        self.assertEqual(len(self.invoke("public", shared_1m=True)["catalog"]), 6)
+        self.sleep.assert_called_once_with(3)
+
+    def test_shared_requires_multi_token_delta_and_cache_progress(self):
+        self.use_shared()
+        sample = self.invoke("sample", shared=True)
+        self.assertNotIn("shared_1m", sample)
+        before = sample["counts"]
+        delta = {
+            "drafts": 3,
+            "draft_tokens": 18,
+            "accepted_tokens": 5,
+            "queries": 20,
+            "hits": 4,
+        }
+        for change, ok in (
+            ({}, True),
+            ({"draft_tokens": 4, "accepted_tokens": 1}, True),
+            ({"draft_tokens": 3, "accepted_tokens": 1}, False),
+            ({"draft_tokens": 19}, False),
+            ({"accepted_tokens": 19}, False),
+            ({"accepted_tokens": 0}, False),
+            ({"hits": 0}, False),
+            ({"hits": 21}, False),
+            ({"queries": 0}, False),
+        ):
+            with self.subTest(change=change):
+                progress = delta | change
+                self.counts = {k: v + progress[k] for k, v in before.items()}
+                reply = self.invoke("post", shared=True, ok=ok)
+                if ok:
+                    self.assertEqual(reply["delta"], progress)
+
+    def test_shared_idle_baseline_and_invalid_totals(self):
+        self.use_shared()
+        for tokens in (29, 181):
+            with patch.dict(self.counts, draft_tokens=tokens, accepted_tokens=1):
+                self.invoke("sample", shared=True, ok=False)
+        with patch.dict(self.counts, {key: 0 for key in self.counts}):
+            self.invoke("sample", shared=True)
+        self.assertEqual(self.invoke("post", shared=True)["delta"], self.counts)
+        with patch.dict(self.counts, draft_tokens=30, accepted_tokens=10):
+            self.invoke("public", shared=True, ok=False)
+
+    def test_shared_guard_refresh_and_expiry(self):
+        self.use_shared()
+        current = self.rows[18009]
+        stale = [model(row["id"]) for row in current]
+        self.rows[18009] = stale
+        self.sleep.side_effect = lambda _: self.rows.update({18009: current})
+        reply = self.invoke("public", shared=True)
+        self.assertEqual(len(reply["catalog"]), 6)
+        self.sleep.assert_called_once_with(3)
+        self.rows[18009] = stale
+        with patch.object(accept.time, "monotonic", side_effect=[0, 76]):
+            self.assertEqual(
+                self.invoke("public", shared=True, ok=False)["error"], "context_18009"
+            )
+
+    def test_shared_never_retries_wrong_routes_or_stale_bridge(self):
+        self.use_shared()
+        for port in accept.PORTS:
+            cards = [row for row in self.rows[port] if row["id"] in accept.TEXT]
+            card = cards[0]
+            cards[1].update(context_length=1048576, max_model_len=1048576)
+            for change in (
+                {"root": accept.PREVIOUS},
+                {"root": "foreign"},
+                {"max_model_len": 1048576},
+                {"context_length": 262144, "max_model_len": 262144},
+            ):
+                with self.subTest(port=port, change=change), patch.dict(card, change):
+                    self.invoke("public", shared=True, ok=False)
+            cards[1].update(context_length=524288, max_model_len=524288)
+        with patch.dict(
+            self.rows[18010][0], context_length=1048576, max_model_len=1048576
+        ):
+            self.invoke("public", shared=True, ok=False)
+        self.sleep.assert_not_called()
 
     def test_pool_sample_and_post(self):
         self.assertEqual(self.invoke("pool")["block_size"], 1088)

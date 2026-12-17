@@ -59,9 +59,11 @@ def check(command, *options):
 
 
 def main():
-    upgrading = sys.argv[1:] == ["--engine-upgrade"]
+    full = sys.argv[1:] == ["--shared-1m"]
+    shared = full or sys.argv[1:] == ["--shared"]
+    upgrading = shared or sys.argv[1:] == ["--engine-upgrade"]
     q.MODEL = bridge.AEON4
-    q.CONTEXT = 1048576
+    q.CONTEXT = 524288 if shared and not full else 1048576
     if not q.drained():
         raise RuntimeError("Expected a drained text engine")
     meta = json.loads(Path("pool.json").read_text())
@@ -115,7 +117,10 @@ def main():
             worker.join()
     q.record(HERE, phase="neighbors", **q.neighbors())
     # Check one long input on an engine update. No concurrency or throughput runs.
-    for n in (262144,) if upgrading else (262144, 524288, q.CONTEXT):
+    probes = (262144,) if upgrading else (262144, 524288, q.CONTEXT)
+    if shared:
+        probes = (q.CONTEXT,)
+    for n in probes:
         long_context.probe(n)
     result = plateau(n)
     q.record(HERE, phase="plateau", **result)

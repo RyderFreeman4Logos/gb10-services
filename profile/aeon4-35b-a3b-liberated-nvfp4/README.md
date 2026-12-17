@@ -1,6 +1,71 @@
 # AEON4 on the shared GB10
 
-## In-place engine update
+## Shared DFlash2 on 0.35
+
+Use this profile on the co-hosted GB10 only after the 96 MTP-1 release.
+It uses the [author's Shared recipe](https://github.com/AEON-7/AEON4-35B-A3B-LIBERATED/blob/2d05853d7c50fe19080bf61d45153edb15c1199d/recipes/spark-shared-nvfp4.sh)
+and the same pinned ARM64 image as 96. The 97 overlay enables DFlash2,
+the author's batch-dependent depth schedule, FP8 draft and target output
+heads, 2,304-token blocks, 16,384-token batches, asynchronous scheduling
+and 32 engine sequences. The public bridge keeps eight active reservations.
+This preserves the shared queue policy across aliases. The weights stay
+NVFP4, the KV cache uses the BF16 model dtype and the indexer stays BF16.
+The output head changes from BF16 to FP8. Exact output parity is untested.
+
+The upstream example caps a single request at 65,536. This deployment
+requires 524,288 and a measured pool large enough for that window after
+10% holdback and block padding. The original 0.55 fraction hit the host's
+5 GiB floor during startup. Start at 0.50 with automatic KV sizing. Allow
+two bounded adjustments toward 6.5 GiB available after a stable excess.
+The 71 GiB container ceiling, zero swap, thermal pacing and integrated
+Guardian remain in force.
+
+1. Install only the config, weights and license from
+   [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/tree/c5a9152602aa9af9165e518f1df3aa09688217fe)
+   in `~/models/hf/Qwen4-35B-A3B-DFlash2-c5a9152602aa`. The installer
+   checks the config and weight SHA-256 and mounts the draft read-only.
+2. Run `stage.sh` with a new absolute destination and copy the resulting
+   directory to GB10. In that directory run
+   `bash cutover.sh --shared --preflight`. Verify both current 96
+   drop-ins and the unchanged bridge before proceeding.
+3. Run `bash cutover.sh --shared --deploy` once. It uses the existing
+   drain, temporary maintenance response, private trial and rollback.
+   Inspect `~/.local/state/gb10-aeon4-shared-20261216/latest-cutover`.
+   Require real multi-token draft and acceptance deltas, cache hits,
+   recall of a synthetic key with 524,032 input tokens, 256 output slots,
+   a drained 60-second plateau within 5–7 GiB, unchanged pooling services,
+   public alias checks and `deploy.ok`. The synthetic checks do not
+   measure throughput or certify 32 concurrent client requests.
+4. Keep the 95 and 96 files and their runtimes intact. A failed private
+   trial restores the 96 configuration. After a public change, rollback
+   first checks for live requests and ownership. Investigate any
+   `rollback.deferred` before taking further action. After promotion, set
+   the xhigh and Raw model cards' history compaction threshold to 262,144.
+   On return to 96 restore the previous model-card versions as well.
+
+### Extend a verified Shared deployment to 1M
+
+The 0.35 image can commit physical KV pages after CUDA graph warmup.
+Read the running engine's measured pool before deciding how large a
+single window can be. The upstream 65,536 example and the 524,288 trial
+do not establish 1M capacity or retrieval.
+
+For an accepted 97 pair, stage a fresh bundle and use
+`bash cutover.sh --shared-1m --preflight` followed by
+`bash cutover.sh --shared-1m --deploy`. This requires the exact 97
+receipts and installed files, reuses the proven memory fraction and
+checks the new engine pool again. It adds the 98 pair only after a
+1,048,320-token synthetic input with 256 output positions, a successful
+key retrieval, the same steady memory gate, live draft and prefix
+counters, and public validation. It does not increase the memory
+fraction on a failed 1M trial. Inspect
+`~/.local/state/gb10-aeon4-shared-1m-20261216/latest-cutover`.
+A failed trial keeps the 524,288 fallback. At 1M the two Open WebUI
+cards can keep their original 524,288 history threshold. Output stays
+capped at 393,216 including up to 262,144 thinking tokens. Input length
+can reduce both limits.
+
+## Previous MTP-1 engine update
 
 The [author's vLLM 0.35.0 release](https://github.com/AEON-7/vllm-ultimate-dgx-spark/blob/b11042538aaf1bf9c5118ceeaedb003a27aaf201/README.md)
 uses a new ARM64 image. The 96 drop-in pins its OCI index and the installer

@@ -13,6 +13,10 @@ from pathlib import Path
 PREVIOUS = "nokeepai/Qwen4-35B-A3B-Unbound"
 ROOT = "AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4"
 CONTEXT = 1_048_576
+SHARED_CONTEXT = 524_288
+SHARED_WINDOWS = {"--shared": SHARED_CONTEXT, "--shared-1m": CONTEXT}
+SHARED_BLOCK = 2304
+SHARED_DRAFT_LIMIT = 6
 POOL_LIMIT = 1_966_080
 ENGINE = 30001
 BASELINE = Path("aeon4-sample.json")
@@ -129,7 +133,7 @@ def metric(text, name):
     return fields, value
 
 
-def capacity(text):
+def capacity(text, *, shared_context=None):
     fields, value = metric(text, "vllm:cache_config_info")
     require(
         value == 1 and fields.get("enable_prefix_caching") == "True", "prefix_caching"
@@ -137,12 +141,15 @@ def capacity(text):
     block = int(fields["block_size"])
     tokens = int(fields["kv_cache_size_tokens"])
     require(block > 0 and tokens > 0, "kv_config")
+    if shared_context is not None:
+        require(block == SHARED_BLOCK, "shared_block_size")
     blocks = fields.get("num_gpu_blocks")
     blocks = None if blocks in (None, "None") else int(blocks)
     effective = tokens if blocks is None else min(tokens, blocks * block)
     # Deduct the safety margin before rounding down. Never round the cap up.
     pool = min(POOL_LIMIT, effective * 9 // 10) // block * block
-    minimum = ((CONTEXT + block - 1) // block + 3) * block
+    context = CONTEXT if shared_context is None else shared_context
+    minimum = ((context + block - 1) // block + 3) * block
     require(pool >= minimum, "insufficient_kv_capacity")
     return {
         "block_size": block,
@@ -155,56 +162,84 @@ def capacity(text):
     }
 
 
-def check_counts(counts, progress=False):
+def check_counts(counts, progress=False, *, shared=False):
     minimum = 1 if progress else 0
     for key in COUNTERS:
         require(type(counts[key]) is int and counts[key] >= minimum, f"counter_{key}")
-    require(
-        counts["accepted_tokens"] <= counts["draft_tokens"] == counts["drafts"],
-        "mtp1_counts",
-    )
+    if shared:
+        drafts, tokens = counts["drafts"], counts["draft_tokens"]
+        require(
+            counts["accepted_tokens"] <= tokens
+            and drafts <= tokens <= SHARED_DRAFT_LIMIT * drafts,
+            "dflash2_counts",
+        )
+        # Allow an idle baseline and shortened drafts. The trial must show
+        # multi-token drafting in its own delta, independent of earlier work.
+        if progress:
+            require(tokens > drafts, "dflash2_progress")
+    else:
+        require(
+            counts["accepted_tokens"] <= counts["draft_tokens"] == counts["drafts"],
+            "mtp1_counts",
+        )
     require(counts["hits"] <= counts["queries"], "prefix_counts")
 
 
-def counters(text):
+def counters(text, *, shared=False):
     counts = {}
     for key, name in COUNTERS.items():
         _, value = metric(text, name)
         require(value.is_integer(), f"integer_{key}")
         counts[key] = int(value)
-    check_counts(counts)
+    check_counts(counts, shared=shared)
     return counts
 
 
-def snapshot(stage):
+def snapshot(stage, *, shared_context=None):
+    context = CONTEXT if shared_context is None else shared_context
     cards = models(ENGINE)
     require(cards.keys() == {ROOT}, "engine_model")
     card = cards[ROOT]
     require(card["root"] in ("/models/aeon4", ROOT), "engine_root")
     require(
-        card["max_model_len"] == CONTEXT
-        and card.get("context_length", CONTEXT) == CONTEXT,
+        card["max_model_len"] == context
+        and card.get("context_length", context) == context,
         "engine_context",
     )
     text = api(ENGINE, "/metrics")
-    result = {"root": ROOT, "context": CONTEXT, **capacity(text)}
+    result = {
+        "root": ROOT,
+        "context": context,
+        **capacity(text, shared_context=shared_context),
+    }
+    if shared_context == CONTEXT:
+        result["shared_1m"] = True
     if stage != "pool":
         _, started = metric(text, "process_start_time_seconds")
         require(started > 0, "process_start")
-        result.update(process_start=started, counts=counters(text))
+        result.update(
+            process_start=started,
+            counts=counters(text, shared=shared_context is not None),
+        )
     return result
 
 
-def compare(before, after):
+def compare(before, after, *, shared=False):
+    # MTP and the larger shared profile now advertise the same window.
+    require(
+        before.get("shared_1m", False) is after.get("shared_1m", False),
+        "changed_shared",
+    )
     for key in after.keys() - {"counts"}:
         require(before[key] == after[key], f"changed_{key}")
-    check_counts(before["counts"])
+    check_counts(before["counts"], shared=shared)
     delta = {k: after["counts"][k] - before["counts"][k] for k in COUNTERS}
-    check_counts(delta, progress=True)
+    check_counts(delta, progress=True, shared=shared)
     return delta
 
 
-def public_catalog(port, deadline):
+def public_catalog(port, deadline, *, shared_context=None):
+    context = CONTEXT if shared_context is None else shared_context
     if port == 18010:
         required = TEXT | RESERVED
     elif port in (18005, 18009):
@@ -218,7 +253,22 @@ def public_catalog(port, deadline):
         if port == 18010 or cards.keys() not in (required, required - {ROOT}):
             break
         roots = {cards[name].get("root") for name in cards.keys() & TEXT}
-        if PREVIOUS not in roots or not roots <= {ROOT, PREVIOUS}:
+        if shared_context is not None:
+            # Same AEON4 route, different window. Only retry complete catalogs
+            # with matching pairs of current or previously advertised lengths.
+            if cards.keys() != required or roots != {ROOT}:
+                break
+            lengths = {
+                (cards[name].get("max_model_len"), cards[name].get("context_length"))
+                for name in required & TEXT
+            }
+            previous = SHARED_CONTEXT if context == CONTEXT else CONTEXT
+            if (previous, previous) not in lengths or not lengths <= {
+                (context, context),
+                (previous, previous),
+            }:
+                break
+        elif PREVIOUS not in roots or not roots <= {ROOT, PREVIOUS}:
             break
         if time.monotonic() >= deadline:
             break
@@ -228,7 +278,7 @@ def public_catalog(port, deadline):
         card = cards[name]
         require(card.get("root") == ROOT, f"root_{port}")
         require(
-            card.get("max_model_len") == card.get("context_length") == CONTEXT,
+            card.get("max_model_len") == card.get("context_length") == context,
             f"context_{port}",
         )
     return len(cards)
@@ -281,8 +331,9 @@ def neighbors():
     return {"embedding_dimensions": len(vector), "rerank_results": len(rows)}
 
 
-def run(stage):
-    result = snapshot(stage)
+def run(stage, *, shared_context=None):
+    shared = shared_context is not None
+    result = snapshot(stage, shared_context=shared_context)
     temp = temperatures()
     if stage == "sample":
         with tempfile.NamedTemporaryFile(
@@ -291,23 +342,35 @@ def run(stage):
             json.dump(result, f)
         Path(f.name).replace(BASELINE)
     elif stage == "post":
-        result["delta"] = compare(json.loads(BASELINE.read_bytes()), result)
+        result["delta"] = compare(
+            json.loads(BASELINE.read_bytes()), result, shared=shared
+        )
     elif stage == "public":
-        check_counts(result["counts"], progress=True)
+        check_counts(result["counts"], progress=True, shared=shared)
         deadline = time.monotonic() + 75
-        result["catalog"] = {port: public_catalog(port, deadline) for port in PORTS}
+        result["catalog"] = {
+            port: public_catalog(port, deadline, shared_context=shared_context)
+            for port in PORTS
+        }
         result["neighbors"] = neighbors()
         temp = temperatures()
     return {**result, "temperature_mC": temp}
 
 
 def main(args):
+    shared_context = SHARED_WINDOWS.get(args[0]) if args else None
+    if shared_context is not None:
+        args = args[1:]
     if len(args) != 1 or args[0] not in ("pool", "sample", "post", "public"):
         print(json.dumps({"ok": False, "error": "stage"}))
         return 1
     stage = args[0]
     try:
-        output = {"ok": True, "stage": stage, **run(stage)}
+        output = {
+            "ok": True,
+            "stage": stage,
+            **run(stage, shared_context=shared_context),
+        }
     except Failure as exc:
         output = {"ok": False, "stage": stage, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001

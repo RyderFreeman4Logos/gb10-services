@@ -1,5 +1,6 @@
 """Exercise the deployment shell in a disposable HOME with fake device and network commands."""
 
+import json
 import pathlib
 import subprocess
 import tempfile
@@ -26,7 +27,12 @@ case $cmd in
     if [[ $2 == show ]]; then
       case $* in
         *" -p Restart "*) if compgen -G "$HOME/run/systemd/user/vllm-aeon-ultimate-uncensored-nvfp4.service.d/*trial.conf" >/dev/null; then echo no; else echo on-failure; fi;;
-        *DropInPaths*) find "$HOME" -name '9[568]-*conf';;
+        *DropInPaths*)
+          if [[ $MODE == promotion-fail && -f "$HOME/.config/systemd/user/$3.d/$OVERLAY" ]]; then
+            touch "$HOME/promoted"
+            exit 21
+          fi
+          find "$HOME" -name '9[5678]-*conf';;
         *InvocationID*)
           if [[ $3 == inkling* && -e "$HOME/bridge-read" ]]; then rm "$HOME/bridge-read";exit 19;fi
           if [[ $3 == vllm-aeon* ]]; then
@@ -36,7 +42,15 @@ case $cmd in
       esac
     fi;;
   sleep|ss) :;;
-  sha256sum) if [[ $* != *release.sha256* && $* != *SHA256SUMS.txt* ]]; then cat >/dev/null;fi;;
+  sha256sum)
+    if [[ $* != *release.sha256* && $* != *SHA256SUMS.txt* ]]; then
+      checks=$(cat)
+      if [[ $SHARED_FLAG == --shared-1m && $checks == *"/Qwen4-35B-A3B-DFlash2-"* ]]; then
+        [[ $checks == *"vllm-aeon-ultimate-uncensored-nvfp4.service.d/96-aeon4-v035.conf"* ]] || exit 38
+        [[ $checks == *"inkling-text-compat.service.d/96-aeon4-v035.conf"* ]] || exit 39
+        touch "$HOME/checked-mtp"
+      fi
+    fi;;
   awk) if [[ ${!#} != /proc/meminfo ]]; then exec /usr/bin/awk "$@"; fi;;
   uname) echo aarch64;;
   df) echo 200000000000;;
@@ -49,8 +63,31 @@ case $cmd in
     esac;;
   curl)
     case $* in
+      *:30001/version) echo '{"version":"0.35.0+aeon.sm121a"}';;
+      *:30001/metrics)
+        block=1088
+        if [[ $SHARED_FLAG == --shared-1m ]]; then block=2304; fi
+        if [[ $MODE == wrong-base ]]; then
+          if [[ $block == 1088 ]]; then block=2304; else block=1088; fi
+        fi
+        echo 'vllm:cache_config_info{block_size="'$block'"} 1';;
       */metrics) printf 'llm_guard_proxy_generation_active 0\nllm_guard_proxy_generation_queued 0\n';;
-      */v1/models) echo '{"object":"list","data":[{"id":"nokeepai/Qwen4-35B-A3B-Unbound"},{"id":"AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4"},{"id":"qwen-27b-latest-raw"}]}';;
+      */v1/models)
+        context=$BASE_CONTEXT
+        if [[ $SHARED == 1 ]]; then
+          if compgen -G "$HOME/run/systemd/user/inkling-text-compat.service.d/*trial.conf" >/dev/null; then
+            context=$SHARED_CONTEXT
+          elif [[ $MODE == public-fail && $* == *:18009/* && $(wc -l < "$HOME/life") == 4 ]]; then
+            # Both the ID read and first context check see the stale cache.
+            echo guard >> "$HOME/guard-reads"
+            if [[ $(wc -l < "$HOME/guard-reads") -le 2 ]]; then
+              context=$SHARED_CONTEXT
+            else
+              touch "$HOME/refreshed"
+            fi
+          fi
+        fi
+        echo '{"object":"list","data":[{"id":"nokeepai/Qwen4-35B-A3B-Unbound"},{"id":"AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4"},{"id":"qwen-27b-latest","max_model_len":'$context',"context_length":'$context'},{"id":"qwen-27b-latest-raw","max_model_len":'$context',"context_length":'$context'}]}';;
       */chat/completions)
         for arg in "$@"; do
           if [[ "$arg" == */gate.reply ]]; then echo '{"error":{"code":"maintenance"}}' >"$arg";fi
@@ -58,32 +95,62 @@ case $cmd in
         echo 423;;
     esac;;
   python3)
+    if [[ $SHARED == 1 && $* == *accept.py* ]]; then
+      [[ $* == *"accept.py $SHARED_FLAG "* ]] || exit 33
+      echo "${!#}" >> "$HOME/stages"
+    fi
     case $* in
+      *"$BASE_LIB/verify_scope.py"*--check*)
+        if [[ $SHARED == 1 && $(wc -l < "$HOME/life") == 4 ]]; then
+          ! compgen -G "$HOME/.config/systemd/user/*/$OVERLAY" >/dev/null || exit 37
+          touch "$HOME/verified-rollback"
+        fi;;
       *--aeon4*--await-container*) if [[ "$MODE" == foreign-start ]];then exit 19;fi;;
       *patch_responses*) [[ $UPGRADE == 0 ]] || exit 32; echo patched > "${!#}";;
       *verify_artifacts*) if [[ "$MODE" == bad-snapshot ]]; then exit 8; fi; echo '{"ok":true,"files":34,"shards":15}';;
+      *accept.py\ --shared\ pool) echo '{"pool_tokens":921600,"block_size":2304}';;
+      *accept.py\ --shared-1m\ pool) echo '{"ok":true,"context":1048576,"pool_tokens":1138176,"block_size":2304}';;
       *accept.py\ pool) echo '{"pool_tokens":1500000,"block_size":256}';;
-      *accept.py\ public)
-        ! compgen -G "$HOME/.config/systemd/user/*/$((95+UPGRADE))-*conf" >/dev/null || exit 20
+      *accept.py\ public|*accept.py\ --shared\ public|*accept.py\ --shared-1m\ public)
+        ! compgen -G "$HOME/.config/systemd/user/*/$OVERLAY" >/dev/null || exit 20
         if [[ "$MODE" == late-collision ]]; then
-          echo external >"$HOME/.config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
+          echo external >"$HOME/.config/systemd/user/inkling-text-compat.service.d/$OVERLAY"
         fi
         if [[ "$MODE" == public-drift ]]; then printf %032x 99 >"$HOME/id"; exit 14;fi
         if [[ "$MODE" == rollback-drift ]]; then touch "$HOME/reclaim"; exit 15;fi
         if [[ "$MODE" == public-fail ]]; then exit 12; fi
         if [[ "$MODE" == public-crash ]]; then echo failed >"$HOME/unit";rm "$HOME/.local/state/gb10-vllm-cids/"*.cid; exit 13; fi;;
       *qualify.drained*) if grep -q failed "$HOME/unit";then exit 1;fi;;
-      *trial.py|*trial.py\ --engine-upgrade)
-        if [[ $UPGRADE == 1 ]];then [[ $* == *--engine-upgrade* ]] || exit 31;fi
+      *check-quality.py*)
+        if [[ $SHARED == 1 ]]; then [[ $* == *" $SHARED_CONTEXT --timeout "* ]] || exit 34; fi;;
+      *trial.py|*trial.py\ --engine-upgrade|*trial.py\ --shared|*trial.py\ --shared-1m)
+        if [[ $SHARED == 1 ]]; then
+          [[ $* == *"trial.py $SHARED_FLAG" ]] || exit 35
+        elif [[ $UPGRADE == 1 ]]; then
+          [[ $* == *--engine-upgrade* ]] || exit 31
+        fi
         if [[ "$MODE" == drift ]]; then printf %032x 99 >"$HOME/id"; exit 10;fi
         if [[ "$MODE" == trial-fail ]];then exit 11;fi
         ok=true
         if [[ "$MODE" == tune && $PWD == *probe-1 ]]; then ok=false;fi
-        if [[ $UPGRADE == 1 ]];then
+        if [[ $MODE == failed-plateau ]]; then ok=false; fi
+        if [[ $SHARED == 1 ]]; then
+          context=$SHARED_CONTEXT
+          input=$((context - 256))
+          long=false
+          if [[ $SHARED_FLAG == --shared-1m ]]; then long=true; fi
+          recall=true
+          if [[ $MODE == short-trial ]]; then context=262144; fi
+          if [[ $MODE == short-recall ]]; then input=524032; fi
+          if [[ $MODE == recall-fail ]]; then recall=false; fi
+          echo '{"accepted":'$ok',"long":'$long',"tested_context":'$context'}' >plateau.json
+          echo '{"input":'$input',"recall":'$recall'}' >checks.jsonl
+        elif [[ $UPGRADE == 1 ]];then
           echo '{"accepted":'$ok',"long":false,"tested_context":262144}' >plateau.json
         else
           echo '{"accepted":'$ok',"long":true}' >plateau.json
         fi;;
+      *shared_util.py*) touch "$HOME/retuned"; [[ ${!#} == 0.50 ]] || exit 36; echo 0.51;;
       *tune.py*) if [[ "$MODE" == resume* ]];then echo 42144366592;else echo 38654705664;fi;;
     esac;;
   *) exit 99;;
@@ -91,7 +158,16 @@ esac
 """
 
 
-def run(mode, exp, calls, upgrade=False):
+def run(mode, exp, calls, upgrade=False, *, shared=False, shared_1m=False):
+    shared = shared or shared_1m
+    upgrade = upgrade or shared
+    shared_flag = "--shared-1m" if shared_1m else "--shared"
+    shared_context = 1048576 if shared_1m else 524288
+    overlay = "95-aeon4.conf"
+    if shared_1m:
+        overlay = "98-aeon4-shared-1m.conf"
+    elif upgrade:
+        overlay = "97-aeon4-shared.conf" if shared else "96-aeon4-v035.conf"
     with tempfile.TemporaryDirectory() as t:
         home = pathlib.Path(t)
 
@@ -179,9 +255,11 @@ def run(mode, exp, calls, upgrade=False):
         flags = []
         state = ".local/state/gb10-aeon4-20261214"
         rollback_files = []
+        prior_links = []
         if upgrade:
-            flags.append("--upgrade-035")
-            state = ".local/state/gb10-aeon4-upgrade-20261216"
+            flags.append(shared_flag if shared else "--upgrade-035")
+            phase = shared_flag[2:] if shared else "upgrade"
+            state = f".local/state/gb10-aeon4-{phase}-20261216"
             (home / ".cache/gb10-aeon4-ple-143463c67b3b").mkdir(parents=True)
             for name in ("inkling-text-compat", "vllm-aeon-ultimate-uncensored-nvfp4"):
                 rollback_files.append(
@@ -204,6 +282,83 @@ def run(mode, exp, calls, upgrade=False):
                 ".local/bin/gb10_thermal.py",
                 (home / "release/gb10_thermal.py").read_text(),
             )
+            if shared:
+                draft = "models/hf/Qwen4-35B-A3B-DFlash2-c5a9152602aa/"
+                write(draft + "config.json")
+                write(draft + "model.safetensors")
+                if mode == "extra-draft-file":
+                    write(draft + "unexpected")
+                for name, template in (
+                    ("inkling-text-compat", "95-aeon4-bridge.conf.in"),
+                    ("vllm-aeon-ultimate-uncensored-nvfp4", "96-aeon4-v035.conf.in"),
+                ):
+                    contents = (home / "release" / template).read_text()
+                    rollback_files.append(
+                        write(
+                            f".config/systemd/user/{name}.service.d/96-aeon4-v035.conf",
+                            contents.replace("aeon4-liberated", "aeon4-v035")
+                            .replace("@POOL@", "1500000")
+                            .replace("@BLOCK@", "1088")
+                            .replace("@KV_BYTES@", "42144366592")
+                            .replace("@RESTART@", "on-failure"),
+                        )
+                    )
+                for name in ("verify_scope_035.py", "inkling_bridge.py"):
+                    rollback_files.append(
+                        write(
+                            ".local/lib/aeon4-v035/" + name.replace("_035", ""),
+                            (home / "release" / name).read_text(),
+                        )
+                    )
+            if shared_1m:
+                # The previous rollout published the actual receipt files as
+                # hardlinks. An identical copy cannot establish ownership.
+                prior = home / ".local/state/gb10-aeon4-shared-20261216"
+                root = prior / "cutover.ABCDEFGH"
+                write(prior / "latest-cutover", str(root) + "\n")
+                write(root / "deploy.ok", "" if mode == "missing-deploy" else "ok")
+                pool = 921600 if mode == "small-pool" else 1133568
+                write(
+                    root / "probe-1/pool.json",
+                    json.dumps(
+                        {"ok": True, "context": 524288, "block_size": 2304, "pool_tokens": pool}
+                    ),
+                )
+                write(
+                    root / "probe-1/plateau.json",
+                    json.dumps({"accepted": mode != "bad-plateau", "tested_context": 524288}),
+                )
+                engine = (home / "release/97-aeon4-shared.conf.in").read_text()
+                bridge = (home / "release/95-aeon4-bridge.conf.in").read_text()
+                prior_engine = write(
+                    root / "accepted.conf",
+                    engine.replace("@UTIL@", "0.52").replace("@RESTART@", "on-failure"),
+                )
+                prior_bridge = write(
+                    root / "bridge.conf",
+                    bridge.replace("aeon4-liberated", "aeon4-shared")
+                    .replace("@POOL@", str(pool))
+                    .replace("@BLOCK@", "2304")
+                    .replace("1048576", "524288"),
+                )
+                for name, receipt in (
+                    ("vllm-aeon-ultimate-uncensored-nvfp4", prior_engine),
+                    ("inkling-text-compat", prior_bridge),
+                ):
+                    path = home / f".config/systemd/user/{name}.service.d/97-aeon4-shared.conf"
+                    if mode == "detached-bridge" and receipt == prior_bridge:
+                        write(path, receipt.read_text())
+                    else:
+                        path.hardlink_to(receipt)
+                        prior_links.append((path, receipt))
+                    rollback_files.append(path)
+                for name in ("verify_scope.py", "inkling_bridge.py"):
+                    rollback_files.append(
+                        write(
+                            ".local/lib/aeon4-shared/" + name,
+                            (home / ".local/lib/aeon4-v035" / name).read_text(),
+                        )
+                    )
             if mode.startswith("resume"):
                 flags.append("--resume-from-38")
                 root = state + "/cutover.abcdefgh"
@@ -222,7 +377,7 @@ def run(mode, exp, calls, upgrade=False):
                 write(root + "/probe-2/plateau.json", '{"accepted":false,"long":false,"tested_context":262144,"min_kib":8500000}')
             if mode == "collision":
                 write(
-                    ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf",
+                    f".config/systemd/user/inkling-text-compat.service.d/{overlay}",
                     "external",
                 )
         snapshot = {
@@ -237,6 +392,12 @@ def run(mode, exp, calls, upgrade=False):
                 "HOME": t,
                 "MODE": mode,
                 "UPGRADE": str(int(upgrade)),
+                "SHARED": str(int(shared)),
+                "SHARED_FLAG": shared_flag,
+                "SHARED_CONTEXT": str(shared_context),
+                "BASE_CONTEXT": "524288" if shared_1m else "1048576",
+                "BASE_LIB": "aeon4-shared" if shared_1m else "aeon4-v035",
+                "OVERLAY": overlay,
                 "XDG_RUNTIME_DIR": t + "/run",
                 "PATH": t + "/bin",
             },
@@ -254,7 +415,7 @@ def run(mode, exp, calls, upgrade=False):
             if mode == "collision":
                 conflict = (
                     home
-                    / ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
+                    / f".config/systemd/user/inkling-text-compat.service.d/{overlay}"
                 )
                 good = (
                     p.returncode != 0
@@ -268,22 +429,53 @@ def run(mode, exp, calls, upgrade=False):
             elif mode == "resume":
                 good = good and "kv_bytes=42144366592" in p.stdout.decode()
             elif mode == "late-collision":
-                conflict = home / ".config/systemd/user/inkling-text-compat.service.d/96-aeon4-v035.conf"
+                conflict = home / f".config/systemd/user/inkling-text-compat.service.d/{overlay}"
                 good = good and conflict.read_text().strip() == "external"
-            elif mode == "bad-protocol":
+            elif exp == "rejected" or mode in ("bad-protocol", "wrong-base", "extra-draft-file"):
                 good = (
                     p.returncode != 0
                     and actual == []
                     and not found
                     and not list(home.glob(state + "/cutover.*"))
+                    and not list(home.glob(f".config/systemd/user/*/{overlay}"))
                 )
             elif exp != "rollback.deferred":
-                deployed = list(home.glob(".config/systemd/user/*/96-aeon4-v035.conf"))
+                deployed = list(home.glob(f".config/systemd/user/*/{overlay}"))
                 good = good and len(deployed) == (2 if exp == "deploy.ok" else 0)
                 good = good and not list(home.glob("run/systemd/user/*/9[89]-*"))
+            if shared and exp == "rollback.ok":
+                good = good and (home / "verified-rollback").exists()
+            if shared_1m and calls:
+                good = good and (home / "checked-mtp").exists()
+                good = good and not (home / "retuned").exists()
+            if shared and mode == "promotion-fail":
+                good = good and (home / "promoted").exists()
+            if shared and mode == "public-fail":
+                good = good and (home / "refreshed").exists()
+            if shared and exp == "deploy.ok" and calls and good:
+                units = home / ".config/systemd/user"
+                engine = (units / "vllm-aeon-ultimate-uncensored-nvfp4.service.d" / overlay).read_text()
+                bridge = (units / "inkling-text-compat.service.d" / overlay).read_text()
+                util = "0.51" if mode == "tune" else "0.50"
+                if shared_1m:
+                    util = "0.52"
+                pool = 1138176 if shared_1m else 921600
+                lib = "aeon4-shared-1m" if shared_1m else "aeon4-shared"
+                stages = ["pool", "sample", "post"] * (len(calls) // 2) + ["public"]
+                good = (
+                    (home / "stages").read_text().splitlines() == stages
+                    and f"--gpu-memory-utilization {util}" in engine
+                    and f"--max-model-len {shared_context}" in engine
+                    and "Restart=on-failure" in engine
+                    and engine.count(f"{lib}/verify_scope.py") == 2
+                    and f"{lib}/inkling_bridge.py" in bridge
+                    and f"--pool-tokens {pool} --block-size 2304 --context-length {shared_context}"
+                    in bridge
+                )
             good = good and all(
                 path.read_bytes() == data for path, data in snapshot.items()
             )
+            good = good and all(path.samefile(receipt) for path, receipt in prior_links)
         elif mode in ["public-crash", "public-fail", "trial-fail"]:
             good = (
                 good
@@ -297,6 +489,44 @@ def run(mode, exp, calls, upgrade=False):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_shared_1m_preserves_promoted_shared_pair(self):
+        for mode, evidence, starts in (
+            ("success", "deploy.ok", 1),
+            ("wrong-base", "rejected", 0),
+            ("small-pool", "rejected", 0),
+            ("missing-deploy", "rejected", 0),
+            ("bad-plateau", "rejected", 0),
+            ("detached-bridge", "rejected", 0),
+            ("failed-plateau", "rollback.ok", 2),
+            ("short-trial", "rollback.ok", 2),
+            ("short-recall", "rollback.ok", 2),
+            ("recall-fail", "rollback.ok", 2),
+            ("public-fail", "rollback.ok", 2),
+            ("promotion-fail", "rollback.ok", 2),
+        ):
+            with self.subTest(mode=mode):
+                run(mode, evidence, ["stop", "start"] * starts, shared_1m=True)
+
+    def test_shared_preserves_both_rollback_pairs(self):
+        for mode, evidence, starts in (
+            ("success", "deploy.ok", 1),
+            ("tune", "deploy.ok", 2),
+            ("collision", "deploy.ok", 0),
+            ("extra-draft-file", "deploy.ok", 0),
+            ("wrong-base", "deploy.ok", 0),
+            ("late-collision", "rollback.deferred", 1),
+            ("foreign-start", "rollback.deferred", 1),
+            ("start-error", "rollback.ok", 2),
+            ("trial-fail", "rollback.ok", 2),
+            ("short-trial", "rollback.ok", 2),
+            ("recall-fail", "rollback.ok", 2),
+            ("promotion-fail", "rollback.ok", 2),
+            ("public-fail", "rollback.ok", 2),
+            ("public-crash", "rollback.ok", 2),
+        ):
+            with self.subTest(mode=mode):
+                run(mode, evidence, ["stop", "start"] * starts, shared=True)
+
     def test_engine_upgrade_keeps_original_pair(self):
         for mode, evidence, starts in (
             ("success", "deploy.ok", 1),

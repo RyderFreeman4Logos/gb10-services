@@ -22,9 +22,16 @@ trialproxy="$runtime/systemd/user/$proxy.d/96-aeon4-trial.conf"
 gate="$runtime/systemd/user/$proxy.d/97-aeon4-maintenance.conf"
 lib="$HOME/.local/lib/aeon4-liberated"
 upgrade=0
+shared=0
+full=0
+previous_context=1048576
+context=1048576
+accept_args=()
 template=95-aeon4.conf.in
 oldcheck=(python3 -I "$HOME/.local/lib/qwen4-unbound/verify_scope.py" --check)
-if [[ ${1:-} == --upgrade-035 ]]; then
+if [[ ${1:-} == --upgrade-035 || ${1:-} == --shared || ${1:-} == --shared-1m ]]; then
+    if [[ $1 != --upgrade-035 ]]; then shared=1; fi
+    if [[ $1 == --shared-1m ]]; then full=1; fi
     shift
     upgrade=1
     state="$HOME/.local/state/gb10-aeon4-upgrade-20261216"
@@ -39,6 +46,36 @@ if [[ ${1:-} == --upgrade-035 ]]; then
     trial="$runtime/systemd/user/$unit.d/98-aeon4-v035-trial.conf"
     trialproxy="$runtime/systemd/user/$proxy.d/98-aeon4-v035-trial.conf"
     gate="$runtime/systemd/user/$proxy.d/99-aeon4-v035-maintenance.conf"
+fi
+if ((shared)); then
+    state="$HOME/.local/state/gb10-aeon4-shared-20261216"
+    mtp_text=$target
+    mtp_bridge=$proxyfile
+    prev=$target
+    oldbridge=$proxyfile
+    previous_lib=$lib
+    oldcheck=(python3 -I "$previous_lib/verify_scope.py" --aeon4 --check)
+    lib="$HOME/.local/lib/aeon4-shared"
+    template=97-aeon4-shared.conf.in
+    target="$base/$unit.d/97-aeon4-shared.conf"
+    proxyfile="$base/$proxy.d/97-aeon4-shared.conf"
+    draft="$HOME/models/hf/Qwen4-35B-A3B-DFlash2-c5a9152602aa"
+    context=524288
+    accept_args=(--shared)
+    if ((full)); then
+        previous_state=$state
+        state="$HOME/.local/state/gb10-aeon4-shared-1m-20261216"
+        prev=$target
+        oldbridge=$proxyfile
+        previous_lib=$lib
+        oldcheck=(python3 -I "$previous_lib/verify_scope.py" --aeon4 --check)
+        lib="$HOME/.local/lib/aeon4-shared-1m"
+        target="$base/$unit.d/98-aeon4-shared-1m.conf"
+        proxyfile="$base/$proxy.d/98-aeon4-shared-1m.conf"
+        previous_context=524288
+        context=1048576
+        accept_args=(--shared-1m)
+    fi
 fi
 get() { curl -fsS --noproxy '*' --max-time 6 "$1"; }
 models() { get "$1/v1/models" | jq -er '.data[].id' | LC_ALL=C sort; }
@@ -117,7 +154,7 @@ ready() {
     return 1
 }
 render() {
-    sed -e "s/@KV_BYTES@/$1/g" -e "s/@RESTART@/$2/g" "$template"
+    sed -e "s/--max-model-len 524288 /--max-model-len $context /" -e "s|/aeon4-shared/verify_scope.py|/${lib##*/}/verify_scope.py|g" -e "s/@UTIL@/$1/g" -e "s/@KV_BYTES@/$1/g" -e "s/@RESTART@/$2/g" "$template"
 }
 image=ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:f743480083e38451fa7e8c4601436142e65bc402bd5e5cd8f6481f8163b415b1
 model="$HOME/models/hf/AEON4-35B-A3B-LIBERATED-NVFP4-143463c67b3b"
@@ -132,6 +169,58 @@ if ((upgrade)); then
     image=ghcr.io/aeon-7/aeon-vllm-ultimate@sha256:b6fefb133ea668ced7fdd276c5950cb0da07722870d95e53a2941d1540a9b95e
     image_id=sha256:d3ea3824e6c9cb9dcf12d30bf10da8fc698f4ec904c16548c4c9a1dc62e4a7d7
 fi
+if ((shared)); then
+    # Same immutable image, different draft, cache geometry and scope verifier path.
+    rollback_image=$image
+    rollback_image_id=$image_id
+fi
+restored_context() {
+    if ((shared)); then
+        get "$1/v1/models" | jq -e --argjson n "$previous_context" '
+            [.data[] | select(.id == "qwen-27b-latest" or .id == "qwen-27b-latest-raw")]
+            | length == 2 and all(.max_model_len == $n and .context_length == $n)' >/dev/null
+    fi
+}
+# Only extend a promoted 97 pair on the same machine. Reuse the proven
+# allocation and verify both fallback files against the previous receipt.
+verify_shared_base() {
+    local source probe pool util
+    source=$(cat "$previous_state/latest-cutover")
+    [[ ! -L $source && ${source%/*} == "$previous_state" && ${source##*/} =~ ^cutover\.[A-Za-z0-9]{8}$ ]]
+    [[ -s $source/deploy.ok && ! -e $source/rollback.start ]]
+    [[ ! -L $prev && ! -L $oldbridge && $source/accepted.conf -ef $prev && $source/bridge.conf -ef $oldbridge ]]
+    for probe in "$source"/probe-{3,2,1}; do [[ ! -d $probe ]] || break; done
+    jq -e '.accepted and .tested_context == 524288' "$probe/plateau.json" >/dev/null
+    pool=$(jq -er 'select(.ok and .block_size == 2304 and .context == 524288) | .pool_tokens' "$probe/pool.json")
+    [[ $pool =~ ^[0-9]+$ && $pool -ge 1057536 ]]
+    util=$(sed -nE 's/.*--gpu-memory-utilization ([0-9.]+) .*/\1/p' "$prev")
+    [[ $util =~ ^0\.5(0[0-9]?|[12][0-9]?|3[0-5]?)$ ]]
+    sed -e "s/@UTIL@/$util/g" -e 's/@RESTART@/on-failure/g' "$template" | cmp - "$prev"
+    sed -e "s/@POOL@/$pool/g" -e 's/@BLOCK@/2304/g' -e 's/1048576/524288/' \
+        -e 's|/aeon4-liberated/|/aeon4-shared/|' 95-aeon4-bridge.conf.in | cmp - "$oldbridge"
+    initial_kv=$util
+}
+verify_shared() {
+    [[ -d $draft && ! -L $draft && -f $draft/model.safetensors && ! -L $draft/model.safetensors ]]
+    [[ -f $draft/config.json && ! -L $draft/config.json ]]
+    [[ $(find "$draft" -mindepth 1 -maxdepth 1 ! -name LICENSE ! -name config.json ! -name model.safetensors -print -quit) == "" ]]
+    printf '%s  %s\n' f82cce39618e509d69ae51a3ed56c774d552b504951c0f9dc138862194f2203c "$mtp_text" \
+        d5db15b7087dd0141016fb9f9004988f332952c3f65d30a3e305bb32a4bb92e7 "$mtp_bridge" \
+        5298612935fcfada0e1dce98c2dfd63b1768ef295c26991bd4e0ccb2cfcdf1b0 "$previous_lib/inkling_bridge.py" \
+        62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f "$draft/config.json" \
+        9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1 "$draft/model.safetensors" |
+        sha256sum --check --strict --quiet
+    cmp verify_scope_035.py "$previous_lib/verify_scope.py"
+    cmp inkling_bridge.py "$previous_lib/inkling_bridge.py"
+    restored_context "$guard"
+    restored_context "$bridge"
+    get "$engine/version" | jq -e '.version == "0.35.0+aeon.sm121a"' >/dev/null
+    local old_block=1088
+    if ((full)); then verify_shared_base; old_block=2304; fi
+    get "$engine/metrics" | grep '^vllm:cache_config_info{' | grep -F "block_size=\"$old_block\"" >/dev/null
+    [[ $(sys show "$unit" -p DropInPaths --value) == *"$prev"* ]]
+    [[ $(sys show "$proxy" -p DropInPaths --value) == *"$oldbridge"* ]]
+}
 verify_upgrade() {
     local f
     sha256sum --check --strict --quiet release.sha256
@@ -142,14 +231,18 @@ verify_upgrade() {
     for f in "$unit" "$proxy" gb10-thermal.service; do sys is-active --quiet "$f"; done
     docker image inspect --platform linux/arm64 "$rollback_image" --format '{{.Id}} {{.Os}} {{.Architecture}}' |
         grep -Fx "$rollback_image_id linux arm64" >/dev/null
-    printf '%s  %s\n' c0a236afdb9f14141074ce37e159417a04ff689b8c613c84abb2d39f66eb073c "$prev" \
-        4bfb5e92cd6142378013cf0aca47464cfc1939629381d6adfe4b3307bf5693ab "$oldbridge" \
-        9c4566063013d615f93dd6731a543dd41f53919487634a755ffe0c7acc25d680 "$previous_lib/responses.py" |
-        sha256sum --check --quiet
     grep -Fqx "AEON_IMAGE = \"$image\"" verify_scope_035.py
     grep -Fq -- "--entrypoint vllm $image " "$template"
-    cmp verify_scope.py "$previous_lib/verify_scope.py"
-    printf '%s  %s\n' f0fcd1e2c4628314ea940421324ad2087927f66a655bde5a9568a25a447c3d87 "$previous_lib/inkling_bridge.py" | sha256sum --check --quiet
+    if ((shared)); then
+        verify_shared
+    else
+        printf '%s  %s\n' c0a236afdb9f14141074ce37e159417a04ff689b8c613c84abb2d39f66eb073c "$prev" \
+            4bfb5e92cd6142378013cf0aca47464cfc1939629381d6adfe4b3307bf5693ab "$oldbridge" \
+            9c4566063013d615f93dd6731a543dd41f53919487634a755ffe0c7acc25d680 "$previous_lib/responses.py" |
+            sha256sum --check --quiet
+        cmp verify_scope.py "$previous_lib/verify_scope.py"
+        printf '%s  %s\n' f0fcd1e2c4628314ea940421324ad2087927f66a655bde5a9568a25a447c3d87 "$previous_lib/inkling_bridge.py" | sha256sum --check --quiet
+    fi
     cmp gb10_thermal.py "$therm"
     [[ -d "$HOME/.cache/gb10-aeon4-ple-143463c67b3b" && ! -L "$lib" ]]
     [[ -x "$HOME/.local/bin/gb10_lifecycle.sh" && -x "$HOME/.local/bin/llm_guard_proxy_publish_cgroup_registration.sh" ]]
@@ -208,7 +301,14 @@ exec 9>"$runtime/inkling-throughput-profile.lock"
 flock -n 9
 initial_kv=$((34 * 1024**3))
 tune_args=()
-if ((upgrade)) && [[ ${1:-} == --resume-from-38 ]]; then
+if ((shared)); then
+    # In shared mode the allocation is the automatic UMA fraction, never a fixed byte count.
+    initial_kv=0.50
+    allocation_label=utilization
+else
+    allocation_label=kv_bytes
+fi
+if ((upgrade && !shared)) && [[ ${1:-} == --resume-from-38 ]]; then
     # Resume only from this host's successfully rolled back, excess-free-RAM
     # trial. Never skip verification, drain or the next functional probe.
     shift
@@ -394,7 +494,8 @@ defer() {
 guard_restored() {
     local deadline=$((SECONDS + 75))
     while ((SECONDS < deadline)); do
-        if models "$guard" >"$run/guard.restored" && cmp -s "$run/guard.before" "$run/guard.restored"; then return 0; fi
+        if models "$guard" >"$run/guard.restored" && cmp -s "$run/guard.before" "$run/guard.restored" &&
+           restored_context "$guard" && restored_context "$bridge"; then return 0; fi
         sleep 3
     done
     return 1
@@ -476,6 +577,7 @@ trial_args=()
 if ((upgrade)); then
     # The first cold 0.35 compilation exhausted headroom at 39.5 GiB.
     trial_args=(--engine-upgrade)
+    if ((shared)); then trial_args=("${accept_args[@]}"); fi
 else
     thermal_changed=1
     set_thermal "$profile/gb10_thermal.py"
@@ -483,12 +585,12 @@ fi
 for pass in 1 2 3; do
     attempt="$run/probe-$pass"
     mkdir "$attempt"
-    echo "$(date -Is) pass=$pass kv_bytes=$kv" | tee -a "$run/progress"
+    echo "$(date -Is) pass=$pass $allocation_label=$kv" | tee -a "$run/progress"
     render "$kv" no >"$attempt/candidate.conf"
     put "$attempt/candidate.conf" "$trial"
     sys daemon-reload
     sys show "$unit" -p DropInPaths --value | grep -F "$trial" >/dev/null
-    released 67
+    if ((shared)); then released 74; else released 67; fi
     sys is-active --quiet gb10-thermal.service
     start_pending=1
     life start --reset-failed
@@ -506,10 +608,10 @@ for pass in 1 2 3; do
     cmp "$run/neighbors.before" "$attempt/neighbors"
     (
         cd "$attempt"
-        python3 -I "$profile/accept.py" pool >pool.json
-        python3 -I "$profile/accept.py" sample >sample.json
+        python3 -I "$profile/accept.py" "${accept_args[@]}" pool >pool.json
+        python3 -I "$profile/accept.py" "${accept_args[@]}" sample >sample.json
         python3 -B "$profile/trial.py" "${trial_args[@]}"
-        python3 -I "$profile/accept.py" post >post.json
+        python3 -I "$profile/accept.py" "${accept_args[@]}" post >post.json
     )
     [[ $(inv "$unit") == "$(cat "$attempt/invocation")" ]]
     neighbors >"$attempt/neighbors.after"
@@ -517,14 +619,22 @@ for pass in 1 2 3; do
     cat "$attempt/plateau.json"
     if jq -e '.accepted==true' "$attempt/plateau.json" >/dev/null; then break; fi
     [[ $pass -lt 3 ]]
-    kv=$(python3 -I tune.py "$attempt/plateau.json" "$kv" "${tune_args[@]}")
+    if ((shared)); then
+        (( !full )) || break
+        kv=$(python3 -I shared_util.py "$attempt" "$kv")
+    else
+        kv=$(python3 -I tune.py "$attempt/plateau.json" "$kv" "${tune_args[@]}")
+    fi
     drain
     [[ $(inv "$unit") == "$candidate" ]]
     life stop
     previous=$candidate
     candidate=""
 done
-if ((upgrade)); then
+if ((shared)); then
+    jq -e --argjson n "$context" '.accepted and .tested_context == $n' "$attempt/plateau.json" >/dev/null
+    jq -es --argjson n "$context" 'any(.[]; .input == ($n - 256) and .recall == true)' "$attempt/checks.jsonl" >/dev/null
+elif ((upgrade)); then
     jq -e '.accepted and .tested_context == 262144 and .long == false' "$attempt/plateau.json" >/dev/null
 else
     jq -e '.accepted and .long' "$attempt/plateau.json" >/dev/null
@@ -532,7 +642,7 @@ fi
 pool=$(jq -er '.pool_tokens' "$attempt/pool.json")
 block=$(jq -er '.block_size' "$attempt/pool.json")
 [[ $pool =~ ^[0-9]+$ && $block =~ ^[0-9]+$ ]]
-sed -e "s/@POOL@/$pool/g" -e "s/@BLOCK@/$block/g" \
+sed -e "s/--context-length 1048576/--context-length $context/" -e "s/@POOL@/$pool/g" -e "s/@BLOCK@/$block/g" \
     -e "s@/aeon4-liberated/inkling_bridge.py@/${lib##*/}/inkling_bridge.py@" 95-aeon4-bridge.conf.in >"$run/bridge.conf"
 render "$kv" on-failure >"$run/accepted.conf"
 # Keep Restart=no and both overlays volatile throughout public validation.
@@ -541,13 +651,13 @@ sys daemon-reload
 [[ $(inv "$unit") == "$candidate" && $(sys show "$unit" -p Restart --value) == no ]]
 public=1
 open_bridge
-python3 -I accept.py public >"$run/public.json"
+python3 -I accept.py "${accept_args[@]}" public >"$run/public.json"
 if ((upgrade)); then
     models "$guard" >"$run/guard.after"
     models "$bridge" >"$run/bridge.after"
     cmp "$run/bridge.before" "$run/bridge.after"
     cmp "$run/guard.before" "$run/guard.after"
-    python3 -I check-quality.py "$guard" 1048576 --timeout 300 --tests models chat raw responses-tiny >"$run/guard.jsonl"
+    python3 -I check-quality.py "$guard" "$context" --timeout 300 --tests models chat raw responses-tiny >"$run/guard.jsonl"
     [[ ! -e "$target" && ! -L "$target" && ! -e "$proxyfile" && ! -L "$proxyfile" ]]
     cmp "$prev" "$run/text.before"
     cmp "$oldbridge" "$run/bridge.before.conf"

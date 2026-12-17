@@ -14,6 +14,13 @@ input and up to 65,536 initial output tokens plus block padding. Validate
 queueing with synthetic clients and preserve the full generation limits.
 Use the profile's paged admission probe only on a drained staging service.
 
+The [Shared DFlash2 rollout](profile/aeon4-35b-a3b-liberated-nvfp4/README.md#shared-dflash2-on-035)
+starts from the 96 MTP-1 release. Use the 97 pair for the author’s dynamic
+draft schedule and a 524,288-token window. The optional 98 pair extends
+a verified 97 installation to 1,048,576. Engine sequence capacity and
+public reservation limits are separate. Keep public xhigh and Raw names
+and use the live catalog for window sizing.
+
 For the 0.33 to 0.35 AEON4 engine update use the profile's
 `cutover.sh --upgrade-035` mode. Keep both 95 drop-ins and the old verifier
 for rollback. Verify the loaded image, native Responses budget, measured
